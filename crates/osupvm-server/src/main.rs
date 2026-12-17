@@ -38,7 +38,7 @@ async fn main() -> anyhow::Result<()> {
     let mut db = Db::open(&config.db_path)?;
     let firestore = FirestoreStore::from_env().map(Arc::new);
     if let Some(ref fs) = firestore {
-        match fs.hydrate_db(&mut db).await {
+        match fs.hydrate_db(&mut db, config.dev_mode).await {
             Ok((u, m, mt)) => tracing::info!("Hydrated from Cloud Firestore: {u} users, {m} map-rates, {mt} matches"),
             Err(e) => tracing::warn!("Firestore startup hydration warning: {e}"),
         }

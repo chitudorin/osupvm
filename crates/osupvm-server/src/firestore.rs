@@ -151,12 +151,25 @@ impl FirestoreStore {
         Ok(())
     }
 
+    async fn delete_document(&self, collection: &str, doc_id: &str) -> Result<()> {
+        let token = self.access_token().await?;
+        let url = format!("{}/{collection}/{doc_id}", self.base_url());
+        let _ = self.http.delete(&url).bearer_auth(&token).send().await?;
+        Ok(())
+    }
+
     /// Hydrate local SQLite cache from Cloud Firestore on server startup.
-    pub async fn hydrate_db(&self, db: &mut Db) -> Result<(usize, usize, usize)> {
+    pub async fn hydrate_db(&self, db: &mut Db, dev_mode: bool) -> Result<(usize, usize, usize)> {
         let map_payloads = self.list_collection_payloads("maps").await?;
         let mut map_rows = Vec::new();
         for p in &map_payloads {
             if let Ok(rates) = serde_json::from_str::<Vec<MapRow>>(p) {
+                if !dev_mode && rates.first().is_some_and(|r| r.seed_source == "demo-seed") {
+                    if let Some(first) = rates.first() {
+                        let _ = self.delete_document("maps", &first.beatmap_id.to_string()).await;
+                    }
+                    continue;
+                }
                 map_rows.extend(rates);
             }
         }
