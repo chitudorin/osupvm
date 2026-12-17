@@ -898,6 +898,154 @@ impl Db {
             .map_err(Into::into)
     }
 
+    pub fn all_beatmap_ids(&self) -> Result<Vec<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT beatmap_id FROM maps ORDER BY beatmap_id ASC")?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn restore_map_rows(&mut self, rows: &[MapRow]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO maps (
+                    beatmap_id, rate, beatmapset_id, keys, artist, title, version, creator,
+                    od, bpm, length_sec, ln_ratio, stars, dominant_skill, skills_json,
+                    seed_source, rating, rd, sigma, wins, matches_played
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            )?;
+            for m in rows {
+                let skills_json = serde_json::to_string(&m.skills)?;
+                let rate_r = (m.rate * 100.0).round() / 100.0;
+                stmt.execute(params![
+                    m.beatmap_id,
+                    rate_r,
+                    m.beatmapset_id,
+                    m.keys,
+                    m.artist,
+                    m.title,
+                    m.version,
+                    m.creator,
+                    m.od,
+                    m.bpm,
+                    m.length_sec,
+                    m.ln_ratio,
+                    m.stars,
+                    m.dominant_skill,
+                    skills_json,
+                    m.seed_source,
+                    m.rating,
+                    m.rd,
+                    m.sigma,
+                    m.wins,
+                    m.matches_played
+                ])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn restore_user_snapshot(
+        &self,
+        user: &UserRow,
+        ladder_4k: Option<&UserLadderRow>,
+        ladder_7k: Option<&UserLadderRow>,
+        history_4k: &[HistoryPoint],
+        history_7k: &[HistoryPoint],
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO users (user_id, username, avatar_url, country_code, banned, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                user.user_id,
+                user.username,
+                user.avatar_url,
+                user.country_code,
+                if user.banned { 1 } else { 0 },
+                now
+            ],
+        )?;
+
+        for l in [ladder_4k, ladder_7k].into_iter().flatten() {
+            let skills_json = serde_json::to_string(&l.skills)?;
+            self.conn.execute(
+                "INSERT OR REPLACE INTO user_ladders
+                 (user_id, keys, rating, rd, sigma, wins, matches_played, skills_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    l.user_id,
+                    l.keys,
+                    l.rating,
+                    l.rd,
+                    l.sigma,
+                    l.wins,
+                    l.matches_played,
+                    skills_json,
+                    now
+                ],
+            )?;
+        }
+
+        self.conn.execute(
+            "DELETE FROM user_history WHERE user_id = ?1",
+            params![user.user_id],
+        )?;
+        for (keys, hist) in [(4u8, history_4k), (7u8, history_7k)] {
+            for pt in hist {
+                self.conn.execute(
+                    "INSERT INTO user_history (user_id, keys, rating, rd, matches_played, timestamp)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![user.user_id, keys, pt.rating, pt.rd, pt.matches_played, pt.timestamp],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn restore_match_snapshot(
+        &self,
+        m: &MatchRow,
+        analysis: Option<&ReplayAnalysis>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO matches (
+                match_id, user_id, beatmap_id, rate, keys, mode, skill_focus, target_acc,
+                result, score_id, accuracy, played_rate, rating_before, rating_after,
+                created_at, completed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                m.match_id,
+                m.user_id,
+                m.beatmap_id,
+                m.rate,
+                m.keys,
+                m.mode,
+                m.skill_focus,
+                m.target_acc,
+                m.result,
+                m.score_id,
+                m.accuracy,
+                m.played_rate,
+                m.rating_before,
+                m.rating_after,
+                m.created_at,
+                m.completed_at
+            ],
+        )?;
+        if let Some(a) = analysis {
+            self.save_replay_analysis(m.match_id, m.score_id, a)?;
+        }
+        Ok(())
+    }
+
     /// Seed a realistic curated starter catalog of 4K & 7K osu!mania maps across lazer rates
     /// when starting with an empty database in DEV_MODE.
     pub fn seed_demo_catalog(&mut self) -> Result<usize> {

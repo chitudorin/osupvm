@@ -164,6 +164,9 @@ pub fn settle_match(
     drop(db);
 
     state.refresh_leaderboards();
+    state.sync_user(m.user_id);
+    state.sync_map(m.beatmap_id);
+    state.sync_match(m.match_id);
 
     let msg = match (result_kind, accuracy_pct) {
         ("WIN", Some(acc)) => format!("Verified {acc:.2}% lazer score — Victory!"),
@@ -234,6 +237,7 @@ pub async fn verify_and_submit(
                 if let Ok(db) = state.db.lock() {
                     let _ = db.save_replay_analysis(m.match_id, Some(900_000_000 + m.match_id), &diag);
                 }
+                state.sync_match(m.match_id);
                 res.analysis = Some(diag);
                 if let Some(ref mut mr) = res.match_row {
                     mr.has_analysis = true;

@@ -70,6 +70,7 @@ pub struct AppState {
     pub db: Mutex<Db>,
     pub cache: RwLock<LeaderboardCache>,
     pub osu: crate::osu_api::OsuApiClient,
+    pub firestore: Option<Arc<crate::firestore::FirestoreStore>>,
 }
 
 impl AppState {
@@ -87,5 +88,56 @@ impl AppState {
             c.maps_4k = maps_4k;
             c.maps_7k = maps_7k;
         }
+    }
+
+    pub fn sync_user(self: &Arc<Self>, user_id: i64) {
+        let Some(fs) = self.firestore.clone() else { return };
+        let snap = {
+            let Ok(db) = self.db.lock() else { return };
+            let Some(user) = db.get_user(user_id).ok().flatten() else { return };
+            crate::firestore::UserSnapshot {
+                user,
+                ladder_4k: db.get_user_ladder(user_id, 4).ok().flatten(),
+                ladder_7k: db.get_user_ladder(user_id, 7).ok().flatten(),
+                history_4k: db.get_user_history(user_id, 4).unwrap_or_default(),
+                history_7k: db.get_user_history(user_id, 7).unwrap_or_default(),
+            }
+        };
+        tokio::spawn(async move {
+            if let Err(e) = fs.save_user_snapshot(&snap).await {
+                tracing::warn!("Firestore sync_user({user_id}) failed: {e}");
+            }
+        });
+    }
+
+    pub fn sync_map(self: &Arc<Self>, beatmap_id: i64) {
+        let Some(fs) = self.firestore.clone() else { return };
+        let rates = {
+            let Ok(db) = self.db.lock() else { return };
+            db.get_map_rates(beatmap_id).unwrap_or_default()
+        };
+        if rates.is_empty() {
+            return;
+        }
+        tokio::spawn(async move {
+            if let Err(e) = fs.save_map_rates(beatmap_id, &rates).await {
+                tracing::warn!("Firestore sync_map({beatmap_id}) failed: {e}");
+            }
+        });
+    }
+
+    pub fn sync_match(self: &Arc<Self>, match_id: i64) {
+        let Some(fs) = self.firestore.clone() else { return };
+        let pair = {
+            let Ok(db) = self.db.lock() else { return };
+            let Some(m) = db.get_match(match_id).ok().flatten() else { return };
+            let a = db.get_replay_analysis(match_id).ok().flatten();
+            (m, a)
+        };
+        tokio::spawn(async move {
+            if let Err(e) = fs.save_match_snapshot(&pair.0, pair.1.as_ref()).await {
+                tracing::warn!("Firestore sync_match({match_id}) failed: {e}");
+            }
+        });
     }
 }

@@ -103,6 +103,8 @@ pub fn matchmake(state: &Arc<AppState>, user_id: i64, params: QueueParams) -> Re
         params.target_acc,
         ladder.rating,
     )?;
+    drop(db);
+    state.sync_match(match_row.match_id);
 
     Ok((match_row, map))
 }

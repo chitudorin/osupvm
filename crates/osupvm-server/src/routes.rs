@@ -159,6 +159,7 @@ async fn auth_osu_callback(
         }
     }
     state.refresh_leaderboards();
+    state.sync_user(me.id);
 
     let session = sign_user_cookie(me.id, &state.config.session_secret);
     let mut out_headers = HeaderMap::new();
@@ -200,6 +201,7 @@ async fn auth_demo_login(
         }
     }
     state.refresh_leaderboards();
+    state.sync_user(user_id);
 
     let session = sign_user_cookie(user_id, &state.config.session_secret);
     let mut out_headers = HeaderMap::new();
@@ -496,6 +498,9 @@ async fn post_admin_import_maps(
     if auth != format!("Bearer {}", state.config.admin_token) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Invalid admin token" }))).into_response();
     }
+    let mut ids: Vec<i64> = items.iter().map(|i| i.beatmap_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
     let res = {
         let mut db = state.db.lock().unwrap();
         db.upsert_maps(&items)
@@ -503,6 +508,9 @@ async fn post_admin_import_maps(
     match res {
         Ok(n) => {
             state.refresh_leaderboards();
+            for bid in ids {
+                state.sync_map(bid);
+            }
             Json(json!({ "imported": n })).into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),

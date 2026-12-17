@@ -1,10 +1,12 @@
 mod auth;
+mod firestore;
 mod matchmaker;
 mod osu_api;
 mod routes;
 mod state;
 mod submission;
 
+use crate::firestore::FirestoreStore;
 use crate::matchmaker::MATCH_TIMEOUT_SECS;
 use crate::osu_api::OsuApiClient;
 use crate::state::{AppConfig, AppState, LeaderboardCache};
@@ -34,8 +36,18 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.charts_dir)?;
 
     let mut db = Db::open(&config.db_path)?;
+    let firestore = FirestoreStore::from_env().map(Arc::new);
+    if let Some(ref fs) = firestore {
+        match fs.hydrate_db(&mut db).await {
+            Ok((u, m, mt)) => tracing::info!("Hydrated from Cloud Firestore: {u} users, {m} map-rates, {mt} matches"),
+            Err(e) => tracing::warn!("Firestore startup hydration warning: {e}"),
+        }
+    }
+
+    let mut seeded_ids = Vec::new();
     if config.dev_mode && db.map_count()? == 0 {
         let n = db.seed_demo_catalog()?;
+        seeded_ids = db.all_beatmap_ids().unwrap_or_default();
         tracing::info!("DEV_MODE: seeded {n} starter 4K/7K map-rate entries");
     }
 
@@ -50,7 +62,11 @@ async fn main() -> anyhow::Result<()> {
         db: Mutex::new(db),
         cache: RwLock::new(LeaderboardCache::default()),
         osu,
+        firestore,
     });
+    for bid in seeded_ids {
+        state.sync_map(bid);
+    }
     state.refresh_leaderboards();
 
     // Background task 1: Match timeout reaper (every 30s)
@@ -150,14 +166,12 @@ async fn process_replay_job(
     beatmap_id: i64,
     rate: f64,
 ) -> anyhow::Result<()> {
-    // 1. Load or fetch cached .osu chart text (~20-50 KB)
+    // 1. Fetch .osu chart text (~20-50 KB) and parse + analyze replay
     let chart_path = PathBuf::from(&state.config.charts_dir).join(format!("{beatmap_id}.osu"));
     let osu_text = if chart_path.exists() {
         std::fs::read_to_string(&chart_path)?
     } else {
-        let text = state.osu.fetch_osu_file(beatmap_id).await?;
-        let _ = std::fs::write(&chart_path, &text);
-        text
+        state.osu.fetch_osu_file(beatmap_id).await?
     };
 
     // 2. Download .osr replay payload from osu! API v2
@@ -168,7 +182,10 @@ async fn process_replay_job(
     let events = parse_osr_events(&osr_bytes, chart.keys, rate)?;
     let analysis = analyze_replay_events(&chart, &events, rate);
 
-    let db = state.db.lock().unwrap();
-    db.save_replay_analysis(match_id, Some(score_id), &analysis)?;
+    {
+        let db = state.db.lock().unwrap();
+        db.save_replay_analysis(match_id, Some(score_id), &analysis)?;
+    }
+    state.sync_match(match_id);
     Ok(())
 }
