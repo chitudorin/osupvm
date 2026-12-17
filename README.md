@@ -22,7 +22,8 @@ Log in with your osu! account in the browser, click **Queue** (ranked) or **Prac
   - Top 3 weakest 10-second sections aligned to the chart's pattern timeline (`Jack`, `Chordstream`, `Tech`, `LN`, `Stream`)
 - **Ultra-Low Memory Architecture (~40–75 MB live RAM):**
   - Single **Rust** binary (`axum` + embedded **SQLite WAL** with 16 MB page cache + in-memory leaderboards — no Redis, no Postgres/MySQL, no Node runtime, no GPU).
-  - Runs comfortably on a **256–512 MB RAM** VPS or container.
+  - Runs comfortably on a **256–512 MB RAM** VPS or Cloud Run container (`min-instances=0` scale-to-zero).
+  - Optional **Cloud Firestore write-through persistence** with **64-shard beatmap storage** (`map_shards/shard_00..shard_63`), keeping cold-start hydration at ≤ 64 Firestore reads for up to ~10,000 beatmaps.
   - Map indexing runs **offline or via daily GitHub Actions** (`osupvm-indexer`) so heavy chart calculation never touches the live server's RAM.
 
 ---
@@ -61,6 +62,9 @@ Log in with your osu! account in the browser, click **Queue** (ranked) or **Prac
    SESSION_SECRET=<openssl rand -hex 32>
    ADMIN_TOKEN=<openssl rand -hex 32>
    DEV_MODE=false
+   # Optional: Cloud Firestore persistence for stateless Cloud Run deployments
+   FIRESTORE_PROJECT=your-gcp-project
+   FIRESTORE_DATABASE=osupvm-db
    ```
 3. Launch with Docker Compose (capped at 512 MB RAM):
    ```bash
@@ -71,12 +75,16 @@ Log in with your osu! account in the browser, click **Queue** (ranked) or **Prac
 
 ## Indexing Ranked 4K & 7K Maps (`osupvm-indexer`)
 
-Keep map seeding completely off your live VPS by running `osupvm-indexer` locally or via the included daily GitHub Action (`.github/workflows/index-maps.yml`):
+Keep map seeding completely off your live server by running `osupvm-indexer` locally or via the included daily GitHub Action (`.github/workflows/index-maps.yml`). API uploads are automatically grouped by Firestore shard (`beatmap_id % 64`) so each shard document is written once per bulk upload:
 
 ```bash
 # Fetch ranked 4K & 7K maps from osu! API v2, analyze across lazer rates, and push to your live server
 cargo run --release -p osupvm-indexer -- fetch-osu \
   --pages 10 \
+  --sort plays_desc \
+  --query "keys=4" \
+  --max-maps 500 \
+  --concurrency 10 \
   --rates 0.85,0.9,1.0,1.1,1.2,1.3 \
   --api-url https://your-domain.com/api/admin/maps/import
 

@@ -24,7 +24,7 @@ pub struct SubmissionResult {
 }
 
 /// Apply Glicko-2+ continuous accuracy update, skillset vector update, and monotonic rate propagation.
-pub fn settle_match(
+pub async fn settle_match(
     state: &Arc<AppState>,
     match_id: i64,
     result_kind: &str, // "WIN" | "LOSS" | "RESIGN" | "TIMEOUT"
@@ -34,143 +34,147 @@ pub fn settle_match(
     passed: bool,
     has_replay: bool,
 ) -> Result<SubmissionResult> {
-    let db = state.db.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-    let m = db
-        .get_match(match_id)?
-        .ok_or_else(|| anyhow!("match {match_id} not found"))?;
-    if m.result != "ONGOING" {
-        let map = db.get_map(m.beatmap_id, m.rate)?;
-        return Ok(SubmissionResult {
-            success: false,
-            message: format!("Match already finished ({})", m.result),
-            match_row: Some(m),
-            map,
-            rating_delta: None,
-            new_rating: None,
-            analysis: None,
-        });
-    }
+    let (user_id, beatmap_id, finished_match, updated_map, rating_delta, new_rating, target_acc) = {
+        let db = state.db.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+        let m = db
+            .get_match(match_id)?
+            .ok_or_else(|| anyhow!("match {match_id} not found"))?;
+        if m.result != "ONGOING" {
+            let map = db.get_map(m.beatmap_id, m.rate)?;
+            return Ok(SubmissionResult {
+                success: false,
+                message: format!("Match already finished ({})", m.result),
+                match_row: Some(m),
+                map,
+                rating_delta: None,
+                new_rating: None,
+                analysis: None,
+            });
+        }
 
-    let map = db
-        .get_map(m.beatmap_id, m.rate)?
-        .ok_or_else(|| anyhow!("map missing"))?;
-    let ladder = db
-        .get_user_ladder(m.user_id, m.keys)?
-        .ok_or_else(|| anyhow!("user ladder missing"))?;
+        let map = db
+            .get_map(m.beatmap_id, m.rate)?
+            .ok_or_else(|| anyhow!("map missing"))?;
+        let ladder = db
+            .get_user_ladder(m.user_id, m.keys)?
+            .ok_or_else(|| anyhow!("user ladder missing"))?;
 
-    let is_win = result_kind == "WIN";
-    let mut rating_delta = None;
-    let mut new_rating = Some(ladder.rating);
+        let is_win = result_kind == "WIN";
+        let mut rating_delta = None;
+        let mut new_rating = Some(ladder.rating);
 
-    if m.mode == "RANKED" {
-        let user_g = GlickoRating {
-            rating: ladder.rating,
-            rd: ladder.rd,
-            sigma: ladder.sigma,
-        };
-        let map_g = GlickoRating {
-            rating: map.rating,
-            rd: map.rd,
-            sigma: map.sigma,
-        };
-
-        let continuous_score = match accuracy_pct {
-            Some(acc) => accuracy_to_outcome(acc, m.target_acc, passed),
-            None => 0.0, // resign or timeout
-        };
-
-        let skill_bonus = (ladder.skills.dot(&map.skills) * 0.25).clamp(-60.0, 60.0);
-        let expected = expected_win_prob(user_g, map_g, skill_bonus);
-
-        let updated_user = update_rating(
-            user_g,
-            &[MatchOutcome {
-                opponent: map_g,
-                score: continuous_score,
-            }],
-            state.config.glicko_tau,
-        );
-        let updated_skills = update_skill_profile(
-            ladder.skills,
-            map.skills,
-            continuous_score,
-            expected,
-            45.0,
-        );
-
-        db.update_user_ladder(m.user_id, m.keys, updated_user, is_win, updated_skills)?;
-
-        // Update played rate + propagate monotonically to lower rates (on win) or higher rates (on loss)
-        let all_rates = db.get_map_rates(m.beatmap_id)?;
-        let mut updated_pairs: Vec<(f64, f64, GlickoRating, Option<bool>)> = Vec::new();
-        for rm in &all_rates {
-            let rm_g = GlickoRating {
-                rating: rm.rating,
-                rd: rm.rd,
-                sigma: rm.sigma,
+        if m.mode == "RANKED" {
+            let user_g = GlickoRating {
+                rating: ladder.rating,
+                rd: ladder.rd,
+                sigma: ladder.sigma,
             };
-            let is_exact = (rm.rate - m.rate).abs() < 0.005;
-            let should_propagate = if is_win {
-                rm.rate <= m.rate + 0.005
-            } else {
-                rm.rate >= m.rate - 0.005
+            let map_g = GlickoRating {
+                rating: map.rating,
+                rd: map.rd,
+                sigma: map.sigma,
             };
-            if should_propagate {
-                let map_score = 1.0 - continuous_score;
-                let next_rm = update_rating(
-                    rm_g,
-                    &[MatchOutcome {
-                        opponent: user_g,
-                        score: map_score,
-                    }],
-                    state.config.glicko_tau,
-                );
-                let map_won_inc = if is_exact { Some(!is_win) } else { None };
-                updated_pairs.push((rm.rate, next_rm.rating, next_rm, map_won_inc));
-            } else {
-                updated_pairs.push((rm.rate, rm.rating, rm_g, None));
+
+            let continuous_score = match accuracy_pct {
+                Some(acc) => accuracy_to_outcome(acc, m.target_acc, passed),
+                None => 0.0, // resign or timeout
+            };
+
+            let skill_bonus = (ladder.skills.dot(&map.skills) * 0.25).clamp(-60.0, 60.0);
+            let expected = expected_win_prob(user_g, map_g, skill_bonus);
+
+            let updated_user = update_rating(
+                user_g,
+                &[MatchOutcome {
+                    opponent: map_g,
+                    score: continuous_score,
+                }],
+                state.config.glicko_tau,
+            );
+            let updated_skills = update_skill_profile(
+                ladder.skills,
+                map.skills,
+                continuous_score,
+                expected,
+                45.0,
+            );
+
+            db.update_user_ladder(m.user_id, m.keys, updated_user, is_win, updated_skills)?;
+
+            // Update played rate + propagate monotonically to lower rates (on win) or higher rates (on loss)
+            let all_rates = db.get_map_rates(m.beatmap_id)?;
+            let mut updated_pairs: Vec<(f64, f64, GlickoRating, Option<bool>)> = Vec::new();
+            for rm in &all_rates {
+                let rm_g = GlickoRating {
+                    rating: rm.rating,
+                    rd: rm.rd,
+                    sigma: rm.sigma,
+                };
+                let is_exact = (rm.rate - m.rate).abs() < 0.005;
+                let should_propagate = if is_win {
+                    rm.rate <= m.rate + 0.005
+                } else {
+                    rm.rate >= m.rate - 0.005
+                };
+                if should_propagate {
+                    let map_score = 1.0 - continuous_score;
+                    let next_rm = update_rating(
+                        rm_g,
+                        &[MatchOutcome {
+                            opponent: user_g,
+                            score: map_score,
+                        }],
+                        state.config.glicko_tau,
+                    );
+                    let map_won_inc = if is_exact { Some(!is_win) } else { None };
+                    updated_pairs.push((rm.rate, next_rm.rating, next_rm, map_won_inc));
+                } else {
+                    updated_pairs.push((rm.rate, rm.rating, rm_g, None));
+                }
+            }
+
+            // Enforce strict rate monotonicity across the beatmap's rate ladder
+            let mut mono: Vec<(f64, f64)> = updated_pairs.iter().map(|(r, v, _, _)| (*r, *v)).collect();
+            enforce_rate_monotonicity(&mut mono);
+            for (i, (rate, _, mut g, map_won)) in updated_pairs.into_iter().enumerate() {
+                g.rating = mono[i].1;
+                db.update_map_rating(m.beatmap_id, rate, g, map_won)?;
+            }
+
+            rating_delta = Some(((updated_user.rating - ladder.rating) * 10.0).round() / 10.0);
+            new_rating = Some((updated_user.rating * 10.0).round() / 10.0);
+        }
+
+        db.finish_match(
+            m.match_id,
+            result_kind,
+            score_id,
+            accuracy_pct,
+            played_rate,
+            new_rating,
+        )?;
+
+        if let Some(sid) = score_id {
+            if has_replay {
+                let _ = db.enqueue_replay(m.match_id, sid, m.beatmap_id, played_rate.unwrap_or(m.rate));
             }
         }
 
-        // Enforce strict rate monotonicity across the beatmap's rate ladder
-        let mut mono: Vec<(f64, f64)> = updated_pairs.iter().map(|(r, v, _, _)| (*r, *v)).collect();
-        enforce_rate_monotonicity(&mut mono);
-        for (i, (rate, _, mut g, map_won)) in updated_pairs.into_iter().enumerate() {
-            g.rating = mono[i].1;
-            db.update_map_rating(m.beatmap_id, rate, g, map_won)?;
-        }
-
-        rating_delta = Some(((updated_user.rating - ladder.rating) * 10.0).round() / 10.0);
-        new_rating = Some((updated_user.rating * 10.0).round() / 10.0);
-    }
-
-    db.finish_match(
-        m.match_id,
-        result_kind,
-        score_id,
-        accuracy_pct,
-        played_rate,
-        new_rating,
-    )?;
-
-    if let Some(sid) = score_id {
-        if has_replay {
-            let _ = db.enqueue_replay(m.match_id, sid, m.beatmap_id, played_rate.unwrap_or(m.rate));
-        }
-    }
-
-    let finished_match = db.get_match(m.match_id)?;
-    let updated_map = db.get_map(m.beatmap_id, m.rate)?;
-    drop(db);
+        let finished_match = db.get_match(m.match_id)?;
+        let updated_map = db.get_map(m.beatmap_id, m.rate)?;
+        (m.user_id, m.beatmap_id, finished_match, updated_map, rating_delta, new_rating, m.target_acc)
+    };
 
     state.refresh_leaderboards();
-    state.sync_user(m.user_id);
-    state.sync_map(m.beatmap_id);
-    state.sync_match(m.match_id);
+    tokio::join!(
+        state.sync_user(user_id),
+        state.sync_map(beatmap_id),
+        state.sync_match(match_id)
+    );
 
     let msg = match (result_kind, accuracy_pct) {
         ("WIN", Some(acc)) => format!("Verified {acc:.2}% lazer score — Victory!"),
-        ("LOSS", Some(acc)) => format!("Submitted {acc:.2}% lazer score (needed {:.2}%).", m.target_acc),
+        ("LOSS", Some(acc)) => format!("Submitted {acc:.2}% lazer score (needed {target_acc:.2}%)."),
         ("RESIGN", _) => "Match resigned.".into(),
         ("TIMEOUT", _) => "Match timed out.".into(),
         _ => "Match settled.".into(),
@@ -228,7 +232,8 @@ pub async fn verify_and_submit(
             Some(m.rate),
             passed,
             false,
-        )?;
+        )
+        .await?;
         // Generate instant demo UR + per-column + section diagnosis so the UI can be inspected live
         if let Some(ref map) = res.map {
             let synthetic_osu = build_synthetic_osu(map);
@@ -237,7 +242,7 @@ pub async fn verify_and_submit(
                 if let Ok(db) = state.db.lock() {
                     let _ = db.save_replay_analysis(m.match_id, Some(900_000_000 + m.match_id), &diag);
                 }
-                state.sync_match(m.match_id);
+                state.sync_match(m.match_id).await;
                 res.analysis = Some(diag);
                 if let Some(ref mut mr) = res.match_row {
                     mr.has_analysis = true;
@@ -334,7 +339,8 @@ pub async fn verify_and_submit(
             Some(*played_rate),
             true,
             best.has_replay,
-        );
+        )
+        .await;
     }
 
     // Found a passing score below threshold — let them retry until they resign or timeout,

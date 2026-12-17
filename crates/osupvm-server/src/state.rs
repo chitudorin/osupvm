@@ -90,7 +90,7 @@ impl AppState {
         }
     }
 
-    pub fn sync_user(self: &Arc<Self>, user_id: i64) {
+    pub async fn sync_user(self: &Arc<Self>, user_id: i64) {
         let Some(fs) = self.firestore.clone() else { return };
         let snap = {
             let Ok(db) = self.db.lock() else { return };
@@ -103,30 +103,57 @@ impl AppState {
                 history_7k: db.get_user_history(user_id, 7).unwrap_or_default(),
             }
         };
-        tokio::spawn(async move {
-            if let Err(e) = fs.save_user_snapshot(&snap).await {
-                tracing::warn!("Firestore sync_user({user_id}) failed: {e}");
-            }
-        });
-    }
-
-    pub fn sync_map(self: &Arc<Self>, beatmap_id: i64) {
-        let Some(fs) = self.firestore.clone() else { return };
-        let rates = {
-            let Ok(db) = self.db.lock() else { return };
-            db.get_map_rates(beatmap_id).unwrap_or_default()
-        };
-        if rates.is_empty() {
-            return;
+        if let Err(e) = fs.save_user_snapshot(&snap).await {
+            tracing::warn!("Firestore sync_user({user_id}) failed: {e}");
         }
-        tokio::spawn(async move {
-            if let Err(e) = fs.save_map_rates(beatmap_id, &rates).await {
-                tracing::warn!("Firestore sync_map({beatmap_id}) failed: {e}");
-            }
-        });
     }
 
-    pub fn sync_match(self: &Arc<Self>, match_id: i64) {
+    pub async fn sync_map(self: &Arc<Self>, beatmap_id: i64) {
+        self.sync_maps_bulk(&[beatmap_id]).await;
+    }
+
+    pub async fn sync_maps_bulk(self: &Arc<Self>, beatmap_ids: &[i64]) {
+        let Some(fs) = self.firestore.clone() else { return };
+        let mut shards: Vec<usize> = beatmap_ids
+            .iter()
+            .map(|&bid| crate::firestore::map_shard_of(bid))
+            .collect();
+        shards.sort_unstable();
+        shards.dedup();
+
+        // Snapshot touched shards from SQLite, then persist concurrently in batches of 8
+        let payloads: Vec<(usize, Vec<MapRow>)> = {
+            let Ok(db) = self.db.lock() else { return };
+            shards
+                .into_iter()
+                .map(|s| {
+                    let rows = db
+                        .get_maps_in_shard(s, crate::firestore::NUM_MAP_SHARDS)
+                        .unwrap_or_default();
+                    (s, rows)
+                })
+                .collect()
+        };
+
+        for chunk in payloads.chunks(8) {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for (shard, rows) in chunk {
+                let fs_c = fs.clone();
+                let s = *shard;
+                let r = rows.clone();
+                handles.push(tokio::spawn(async move {
+                    if let Err(e) = fs_c.save_map_shard(s, &r).await {
+                        tracing::warn!("Firestore sync shard_{s:02} failed: {e}");
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        }
+    }
+
+    pub async fn sync_match(self: &Arc<Self>, match_id: i64) {
         let Some(fs) = self.firestore.clone() else { return };
         let pair = {
             let Ok(db) = self.db.lock() else { return };
@@ -134,10 +161,8 @@ impl AppState {
             let a = db.get_replay_analysis(match_id).ok().flatten();
             (m, a)
         };
-        tokio::spawn(async move {
-            if let Err(e) = fs.save_match_snapshot(&pair.0, pair.1.as_ref()).await {
-                tracing::warn!("Firestore sync_match({match_id}) failed: {e}");
-            }
-        });
+        if let Err(e) = fs.save_match_snapshot(&pair.0, pair.1.as_ref()).await {
+            tracing::warn!("Firestore sync_match({match_id}) failed: {e}");
+        }
     }
 }

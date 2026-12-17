@@ -573,6 +573,14 @@ impl Db {
         Ok(rows)
     }
 
+    pub fn existing_beatmap_ids(&self) -> Result<std::collections::HashSet<i64>> {
+        let mut stmt = self.conn.prepare("SELECT DISTINCT beatmap_id FROM maps")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<std::result::Result<std::collections::HashSet<i64>, _>>()?;
+        Ok(ids)
+    }
+
     pub fn get_ongoing_match(&self, user_id: i64) -> Result<Option<MatchRow>> {
         self.conn
             .query_row(
@@ -904,6 +912,21 @@ impl Db {
             .prepare("SELECT DISTINCT beatmap_id FROM maps ORDER BY beatmap_id ASC")?;
         let rows = stmt
             .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_maps_in_shard(&self, shard: usize, num_shards: usize) -> Result<Vec<MapRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT beatmap_id, beatmapset_id, rate, keys, artist, title, version, creator,
+                    od, bpm, length_sec, ln_ratio, stars, dominant_skill, skills_json,
+                    seed_source, rating, rd, sigma, wins, matches_played
+             FROM maps
+             WHERE (ABS(beatmap_id) % ?1) = ?2
+             ORDER BY beatmap_id ASC, rate ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![num_shards as i64, shard as i64], row_to_map)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }

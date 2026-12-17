@@ -4,7 +4,16 @@ use osupvm_core::db::{Db, HistoryPoint, MapRow, MatchRow, UserLadderRow, UserRow
 use osupvm_core::replay::ReplayAnalysis;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use tokio::sync::Mutex;
+
+/// 64 deterministic shards (`beatmap_id % 64`) pack up to ~10,000+ beatmaps (~60,000 rate entries)
+/// into at most 64 Firestore reads per Cloud Run cold start (well under the 1 MiB/doc and 50k reads/day limits).
+pub const NUM_MAP_SHARDS: usize = 64;
+
+pub fn map_shard_of(beatmap_id: i64) -> usize {
+    (beatmap_id.unsigned_abs() % (NUM_MAP_SHARDS as u64)) as usize
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSnapshot {
@@ -47,7 +56,7 @@ impl FirestoreStore {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "osupvm-db".into());
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(20))
             .build()
             .ok()?;
         Some(Self {
@@ -90,7 +99,7 @@ impl FirestoreStore {
         Ok(tok)
     }
 
-    async fn list_collection_payloads(&self, collection: &str) -> Result<Vec<String>> {
+    async fn list_collection_payloads(&self, collection: &str) -> Result<Vec<(String, String)>> {
         let token = self.access_token().await?;
         let mut out = Vec::new();
         let mut page_token: Option<String> = None;
@@ -111,13 +120,19 @@ impl FirestoreStore {
             let val: Value = res.json().await?;
             if let Some(docs) = val.get("documents").and_then(|d| d.as_array()) {
                 for doc in docs {
+                    let doc_id = doc
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .and_then(|n| n.rsplit('/').next())
+                        .unwrap_or("")
+                        .to_string();
                     if let Some(p) = doc
                         .get("fields")
                         .and_then(|f| f.get("payload"))
                         .and_then(|v| v.get("stringValue"))
                         .and_then(|s| s.as_str())
                     {
-                        out.push(p.to_string());
+                        out.push((doc_id, p.to_string()));
                     }
                 }
             }
@@ -159,29 +174,64 @@ impl FirestoreStore {
     }
 
     /// Hydrate local SQLite cache from Cloud Firestore on server startup.
+    /// Reads sharded `map_shards` (<= 64 docs) and automatically migrates & deletes any legacy `maps/*` docs.
     pub async fn hydrate_db(&self, db: &mut Db, dev_mode: bool) -> Result<(usize, usize, usize)> {
-        let map_payloads = self.list_collection_payloads("maps").await?;
+        // 1. Load sharded maps (at most 64 Firestore reads!)
+        let shard_payloads = self.list_collection_payloads("map_shards").await?;
         let mut map_rows = Vec::new();
-        for p in &map_payloads {
-            if let Ok(rates) = serde_json::from_str::<Vec<MapRow>>(p) {
-                if !dev_mode && rates.first().is_some_and(|r| r.seed_source == "demo-seed") {
-                    if let Some(first) = rates.first() {
-                        let _ = self.delete_document("maps", &first.beatmap_id.to_string()).await;
+        for (_, p) in &shard_payloads {
+            if let Ok(rows) = serde_json::from_str::<Vec<MapRow>>(p) {
+                for r in rows {
+                    if !dev_mode && r.seed_source == "demo-seed" {
+                        continue;
                     }
-                    continue;
+                    map_rows.push(r);
                 }
-                map_rows.extend(rates);
             }
         }
-        let maps_restored = if !map_rows.is_empty() {
+        let mut maps_restored = if !map_rows.is_empty() {
             db.restore_map_rows(&map_rows)?
         } else {
             0
         };
 
+        // 2. One-time auto-migration of any legacy unsharded `maps/{beatmap_id}` documents
+        let legacy_maps = self.list_collection_payloads("maps").await?;
+        if !legacy_maps.is_empty() {
+            let mut legacy_rows = Vec::new();
+            let mut touched_shards = BTreeSet::new();
+            let mut legacy_ids = Vec::with_capacity(legacy_maps.len());
+            for (doc_id, p) in &legacy_maps {
+                legacy_ids.push(doc_id.clone());
+                if let Ok(rates) = serde_json::from_str::<Vec<MapRow>>(p) {
+                    if !dev_mode && rates.first().is_some_and(|r| r.seed_source == "demo-seed") {
+                        continue;
+                    }
+                    if let Some(first) = rates.first() {
+                        touched_shards.insert(map_shard_of(first.beatmap_id));
+                    }
+                    legacy_rows.extend(rates);
+                }
+            }
+            if !legacy_rows.is_empty() {
+                maps_restored += db.restore_map_rows(&legacy_rows)?;
+            }
+            for shard in touched_shards {
+                let rows = db.get_maps_in_shard(shard, NUM_MAP_SHARDS)?;
+                if let Err(e) = self.save_map_shard(shard, &rows).await {
+                    tracing::warn!("Legacy migration shard_{shard:02} write failed: {e}");
+                }
+            }
+            for doc_id in legacy_ids {
+                let _ = self.delete_document("maps", &doc_id).await;
+            }
+            tracing::info!("Migrated legacy maps/* documents into 64-shard map_shards collection");
+        }
+
+        // 3. Load users
         let user_payloads = self.list_collection_payloads("users").await?;
         let mut users_restored = 0usize;
-        for p in &user_payloads {
+        for (_, p) in &user_payloads {
             if let Ok(snap) = serde_json::from_str::<UserSnapshot>(p) {
                 if db
                     .restore_user_snapshot(
@@ -198,9 +248,10 @@ impl FirestoreStore {
             }
         }
 
+        // 4. Load matches
         let match_payloads = self.list_collection_payloads("matches").await?;
         let mut matches_restored = 0usize;
-        for p in &match_payloads {
+        for (_, p) in &match_payloads {
             if let Ok(snap) = serde_json::from_str::<MatchSnapshot>(p) {
                 if db
                     .restore_match_snapshot(&snap.match_row, snap.analysis.as_ref())
@@ -214,6 +265,30 @@ impl FirestoreStore {
         Ok((users_restored, maps_restored, matches_restored))
     }
 
+    pub async fn save_map_shard(&self, shard: usize, rows: &[MapRow]) -> Result<()> {
+        let doc_id = format!("shard_{shard:02}");
+        if rows.is_empty() {
+            let _ = self.delete_document("map_shards", &doc_id).await;
+            return Ok(());
+        }
+        let payload = serde_json::to_string(rows)?;
+        let mut beatmap_ids = BTreeSet::new();
+        for r in rows {
+            beatmap_ids.insert(r.beatmap_id);
+        }
+        self.patch_document(
+            "map_shards",
+            &doc_id,
+            json!({
+                "shard": { "integerValue": shard.to_string() },
+                "beatmap_count": { "integerValue": beatmap_ids.len().to_string() },
+                "rate_entries": { "integerValue": rows.len().to_string() },
+                "payload": { "stringValue": payload }
+            }),
+        )
+        .await
+    }
+
     pub async fn save_user_snapshot(&self, snap: &UserSnapshot) -> Result<()> {
         let payload = serde_json::to_string(snap)?;
         let r4 = snap.ladder_4k.as_ref().map(|l| l.rating).unwrap_or(1500.0);
@@ -225,25 +300,6 @@ impl FirestoreStore {
                 "username": { "stringValue": snap.user.username },
                 "rating_4k": { "doubleValue": r4 },
                 "rating_7k": { "doubleValue": r7 },
-                "payload": { "stringValue": payload }
-            }),
-        )
-        .await
-    }
-
-    pub async fn save_map_rates(&self, beatmap_id: i64, rates: &[MapRow]) -> Result<()> {
-        let Some(first) = rates.first() else {
-            return Ok(());
-        };
-        let payload = serde_json::to_string(rates)?;
-        self.patch_document(
-            "maps",
-            &beatmap_id.to_string(),
-            json!({
-                "keys": { "integerValue": first.keys.to_string() },
-                "title": { "stringValue": first.title },
-                "artist": { "stringValue": first.artist },
-                "dominant_skill": { "stringValue": first.dominant_skill },
                 "payload": { "stringValue": payload }
             }),
         )

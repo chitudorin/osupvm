@@ -159,7 +159,7 @@ async fn auth_osu_callback(
         }
     }
     state.refresh_leaderboards();
-    state.sync_user(me.id);
+    state.sync_user(me.id).await;
 
     let session = sign_user_cookie(me.id, &state.config.session_secret);
     let mut out_headers = HeaderMap::new();
@@ -201,7 +201,7 @@ async fn auth_demo_login(
         }
     }
     state.refresh_leaderboards();
-    state.sync_user(user_id);
+    state.sync_user(user_id).await;
 
     let session = sign_user_cookie(user_id, &state.config.session_secret);
     let mut out_headers = HeaderMap::new();
@@ -285,7 +285,9 @@ async fn post_queue(
             target_acc: 95.0,
             rating_offset: 0.0,
         },
-    ) {
+    )
+    .await
+    {
         Ok((m, map)) => Json(json!({
             "match": m,
             "map": map,
@@ -327,7 +329,9 @@ async fn post_practice(
             target_acc,
             rating_offset,
         },
-    ) {
+    )
+    .await
+    {
         Ok((m, map)) => Json(json!({
             "match": m,
             "map": map,
@@ -370,7 +374,7 @@ async fn post_resign(headers: HeaderMap, State(state): State<Arc<AppState>>) -> 
     let Some(m) = ongoing else {
         return Json(json!({ "success": false, "message": "No active match" })).into_response();
     };
-    match settle_match(&state, m.match_id, "RESIGN", None, None, None, false, false) {
+    match settle_match(&state, m.match_id, "RESIGN", None, None, None, false, false).await {
         Ok(res) => Json(res).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
@@ -508,9 +512,7 @@ async fn post_admin_import_maps(
     match res {
         Ok(n) => {
             state.refresh_leaderboards();
-            for bid in ids {
-                state.sync_map(bid);
-            }
+            state.sync_maps_bulk(&ids).await;
             Json(json!({ "imported": n })).into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),

@@ -64,8 +64,8 @@ async fn main() -> anyhow::Result<()> {
         osu,
         firestore,
     });
-    for bid in seeded_ids {
-        state.sync_map(bid);
+    if !seeded_ids.is_empty() {
+        state.sync_maps_bulk(&seeded_ids).await;
     }
     state.refresh_leaderboards();
 
@@ -82,7 +82,7 @@ async fn main() -> anyhow::Result<()> {
                         .unwrap_or_default()
                 };
                 for m in expired {
-                    if let Err(e) = settle_match(&st, m.match_id, "TIMEOUT", None, None, None, false, false) {
+                    if let Err(e) = settle_match(&st, m.match_id, "TIMEOUT", None, None, None, false, false).await {
                         tracing::warn!("timeout cleanup failed for match {}: {e}", m.match_id);
                     }
                 }
@@ -186,6 +186,6 @@ async fn process_replay_job(
         let db = state.db.lock().unwrap();
         db.save_replay_analysis(match_id, Some(score_id), &analysis)?;
     }
-    state.sync_match(match_id);
+    state.sync_match(match_id).await;
     Ok(())
 }
