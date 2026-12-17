@@ -357,8 +357,8 @@ pub fn parse_and_analyze_osu(text: &str, rate: f64) -> Result<ChartAnalysis> {
     let key_factor = if keys == 7 { 1.12 } else { 1.0 };
     let od_factor = 1.0 + (od - 8.0) * 0.025;
     let estimated_stars =
-        ((core_strain.powf(0.58) * 1.15 * key_factor * od_factor) + (drain_sec / 180.0).ln_1p() * 0.25)
-            .clamp(0.5, 13.5);
+        ((core_strain.powf(0.62) * 0.56 * key_factor * od_factor) + (drain_sec / 180.0).ln_1p() * 0.15)
+            .clamp(0.4, 13.5);
 
     let skills = SkillVector {
         stream: acc_stream,

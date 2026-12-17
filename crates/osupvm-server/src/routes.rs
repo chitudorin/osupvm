@@ -36,6 +36,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/leaderboard/users", get(get_user_leaderboard))
         .route("/leaderboard/maps", get(get_map_leaderboard))
         .route("/admin/maps/import", post(post_admin_import_maps))
+        .route("/admin/maps/export", get(get_admin_export_maps))
 }
 
 async fn get_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -515,6 +516,27 @@ async fn post_admin_import_maps(
             state.sync_maps_bulk(&ids).await;
             Json(json!({ "imported": n })).into_response()
         }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn get_admin_export_maps(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    if state.config.admin_token.is_empty() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "ADMIN_TOKEN not configured" }))).into_response();
+    }
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if auth != format!("Bearer {}", state.config.admin_token) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Invalid admin token" }))).into_response();
+    }
+    let db = state.db.lock().unwrap();
+    match db.export_all_maps() {
+        Ok(rows) => Json(rows).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
 }

@@ -429,7 +429,8 @@ impl Db {
                     stars = excluded.stars,
                     dominant_skill = excluded.dominant_skill,
                     skills_json = excluded.skills_json,
-                    seed_source = excluded.seed_source",
+                    seed_source = excluded.seed_source,
+                    rating = CASE WHEN maps.matches_played = 0 THEN excluded.rating ELSE maps.rating END",
             )?;
             for m in items {
                 let skills_json = serde_json::to_string(&m.skills)?;
@@ -460,6 +461,19 @@ impl Db {
         }
         tx.commit()?;
         Ok(count)
+    }
+
+    pub fn export_all_maps(&self) -> Result<Vec<MapRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT beatmap_id, beatmapset_id, rate, keys, artist, title, version, creator,
+                    od, bpm, length_sec, ln_ratio, stars, dominant_skill, skills_json,
+                    seed_source, rating, rd, sigma, wins, matches_played
+             FROM maps ORDER BY beatmap_id ASC, rate ASC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_map)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn get_map(&self, beatmap_id: i64, rate: f64) -> Result<Option<MapRow>> {

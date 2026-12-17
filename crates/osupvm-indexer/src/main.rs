@@ -143,6 +143,8 @@ struct OsuBeatmap {
     cs: f64,
     total_length: f64,
     version: String,
+    #[serde(default)]
+    difficulty_rating: f64,
 }
 
 #[tokio::main]
@@ -246,7 +248,7 @@ async fn main() -> Result<()> {
                 .await?;
 
             // Collect candidate beatmaps across pages first (deduped + skip already indexed)
-            let mut candidates: Vec<(i64, i64, String, String, String, String)> = Vec::new();
+            let mut candidates: Vec<(i64, i64, String, String, String, String, f64)> = Vec::new();
             let mut seen_ids = existing_ids;
             let mut cursor: Option<String> = None;
             for page in 0..pages {
@@ -290,6 +292,7 @@ async fn main() -> Result<()> {
                             set.title.clone(),
                             bm.version.clone(),
                             set.creator.clone(),
+                            bm.difficulty_rating,
                         ));
                         if max_maps > 0 && candidates.len() >= max_maps {
                             break;
@@ -315,7 +318,7 @@ async fn main() -> Result<()> {
             let http_spawn = http.clone();
             let rates_spawn = rate_list.clone();
             tokio::spawn(async move {
-                for (bid, bsid, artist, title, version, creator) in candidates {
+                for (bid, bsid, artist, title, version, creator, official_sr) in candidates {
                     let Ok(permit) = sem.clone().acquire_owned().await else {
                         break;
                     };
@@ -332,8 +335,25 @@ async fn main() -> Result<()> {
                                     status_code = r.status().as_u16();
                                     if r.status().is_success() {
                                         if let Ok(text) = r.text().await {
+                                            // Anchor 1.0x to osu! API's official difficulty_rating
+                                            // and scale custom rates proportionally via physical strain ratio
+                                            let base_est = parse_and_analyze_osu(&text, 1.0)
+                                                .ok()
+                                                .map(|b| b.estimated_stars)
+                                                .unwrap_or(0.0);
                                             for &rate in rates_c.iter() {
                                                 if let Ok(a) = parse_and_analyze_osu(&text, rate) {
+                                                    let stars = if official_sr > 0.05 && base_est > 0.05 {
+                                                        let scaled = if (rate - 1.0).abs() < 0.005 {
+                                                            official_sr
+                                                        } else {
+                                                            official_sr * (a.estimated_stars / base_est)
+                                                        };
+                                                        ((scaled.clamp(0.2, 15.0)) * 100.0).round() / 100.0
+                                                    } else {
+                                                        a.estimated_stars
+                                                    };
+                                                    let initial_rating = star_to_rating(stars).round();
                                                     out.push(MapImportItem {
                                                         beatmap_id: bid,
                                                         beatmapset_id: bsid,
@@ -347,11 +367,11 @@ async fn main() -> Result<()> {
                                                         bpm: a.bpm,
                                                         length_sec: a.drain_sec,
                                                         ln_ratio: a.ln_ratio,
-                                                        stars: a.estimated_stars,
-                                                        initial_rating: a.initial_rating,
+                                                        stars,
+                                                        initial_rating,
                                                         dominant_skill: a.dominant_skill,
                                                         skills: a.skills,
-                                                        seed_source: "osupvm-builtin".into(),
+                                                        seed_source: "osu-sr-anchored".into(),
                                                     });
                                                 }
                                             }
