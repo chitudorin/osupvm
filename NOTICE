@@ -1,0 +1,41 @@
+osuPvM — Third-Party Notices and Licensing
+==========================================
+
+osuPvM is licensed under the MIT License (see LICENSE).
+
+No LGPL, GPL, or non-commercial third-party code or assets (such as tosu /
+ms-osumem or ppy/osu-resources mod icons) are bundled in this repository.
+
+Acknowledgments & Upstream Influences
+-------------------------------------
+
+1. QuaverPvM (QuaverPvM.API & QuaverPvM.Website)
+   Copyright (c) 2021 IceDynamix
+   License: MIT
+   https://github.com/IceDynamix/QuaverPvM.API
+   https://github.com/IceDynamix/QuaverPvM.Website
+   Concept of Player-vs-Map Glicko-2 rating, monotonic rate propagation, and
+   Tetr.io-style rank tiers.
+
+2. ManiaScope
+   Copyright (c) 2026 robby250
+   License: MIT (excluding crates/ms-osumem which is not used here)
+   https://github.com/robby250/maniascope
+   Inspiration for multi-skill difficulty breakdown, rate-elasticity seeding,
+   and offline ms-calc integration format.
+
+3. osu! / osu!lazer Judgement Semantics
+   Copyright (c) ppy Pty Ltd
+   License: MIT
+   https://github.com/ppy/osu
+   osu!lazer mania hit window and hold-release semantics used in server-side
+   replay UR/diagnostic simulation.
+
+4. Optional External Seeders (Not Bundled)
+   - XDC1 by TheBagelOfMan (MIT, https://github.com/TheBagelOfMan/xdc1) —
+     if used via osupvm-indexer's external seeder hook, please notify the author
+     as requested in its README.
+
+osu! and osu!lazer are trademarks of ppy Pty Ltd. osuPvM is an unaffiliated
+third-party community tool. Beatmaps remain the property of their respective
+mappers and copyright holders.

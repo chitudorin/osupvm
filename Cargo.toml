@@ -1,0 +1,14 @@
+[workspace]
+members = [
+    "crates/osupvm-core",
+    "crates/osupvm-server",
+    "crates/osupvm-indexer",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

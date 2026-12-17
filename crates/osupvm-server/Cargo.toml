@@ -1,0 +1,26 @@
+[package]
+name = "osupvm-server"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Ultra-lean clientless osu!lazer 4K & 7K Player-vs-Map web server"
+
+[dependencies]
+anyhow = "1"
+axum = "0.7"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+dotenvy = "0.15"
+hex = "0.4"
+hmac = "0.12"
+osupvm-core = { path = "../osupvm-core" }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
+tower-http = { version = "0.5", features = ["fs", "cors", "compression-gzip", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+urlencoding = "2"

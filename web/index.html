@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>osuPvM — Clientless 4K &amp; 7K Player vs. Map for osu!lazer</title>
+  <meta name="description" content="Clientless 4K and 7K osu!mania Player vs. Map ranked ladder, targeted practice queue, and server-side replay UR diagnosis for osu!lazer." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230c0e12'/%3E%3Crect x='5' y='14' width='4' height='12' rx='1.5' fill='%2322d3ee'/%3E%3Crect x='11' y='8' width='4' height='18' rx='1.5' fill='%2322d3ee'/%3E%3Crect x='17' y='11' width='4' height='15' rx='1.5' fill='%23f59e0b'/%3E%3Crect x='23' y='6' width='4' height='20' rx='1.5' fill='%2322d3ee'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body data-keys="4">
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="header-left">
+        <a href="#play" class="brand" data-nav="play" aria-label="osuPvM Home">
+          <span class="brand-mark" aria-hidden="true">
+            <span></span><span></span><span></span><span></span>
+          </span>
+          <span class="brand-name">osu<strong>PvM</strong></span>
+        </a>
+
+        <div class="keymode-switch" role="group" aria-label="Keymode selector">
+          <button type="button" class="keymode-btn is-active" data-keys-btn="4" aria-pressed="true">4K</button>
+          <button type="button" class="keymode-btn" data-keys-btn="7" aria-pressed="false">7K</button>
+        </div>
+      </div>
+
+      <nav class="main-nav" aria-label="Primary navigation">
+        <a href="#play" class="nav-link" data-nav="play">Play</a>
+        <a href="#leaderboards" class="nav-link" data-nav="leaderboards">Leaderboards</a>
+        <a href="#maps" class="nav-link" data-nav="maps">Maps</a>
+        <a href="#profile" class="nav-link" data-nav="profile">Profile</a>
+        <a href="#guide" class="nav-link" data-nav="guide">Guide</a>
+      </nav>
+
+      <div class="header-auth" id="header-auth">
+        <span class="muted mono text-xs">Loading…</span>
+      </div>
+    </div>
+  </header>
+
+  <div id="banner-slot" class="banner-slot" aria-live="polite"></div>
+
+  <main id="app-main" class="app-main" tabindex="-1">
+    <div class="loading-state">
+      <span class="spinner" aria-hidden="true"></span>
+      <span>Loading osuPvM…</span>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div class="footer-left">
+        <span class="mono">osuPvM</span>
+        <span class="sep">·</span>
+        <span>Clientless 4K &amp; 7K PvM for osu!lazer</span>
+      </div>
+      <div class="footer-right mono">
+        <span>Glicko-2+ Continuous</span>
+        <span class="sep">·</span>
+        <span>Server-side .osr UR Analysis</span>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Replay Diagnosis Drawer / Modal -->
+  <div id="ur-drawer-backdrop" class="drawer-backdrop" hidden>
+    <aside class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="ur-drawer-title">
+      <div class="drawer-header">
+        <div>
+          <div class="drawer-kicker mono" id="ur-drawer-kicker">REPLAY UR DIAGNOSIS</div>
+          <h2 id="ur-drawer-title" class="drawer-title">Match Analysis</h2>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="ur-drawer-close" aria-label="Close replay diagnosis">
+          Close ✕
+        </button>
+      </div>
+      <div class="drawer-body" id="ur-drawer-body"></div>
+    </aside>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

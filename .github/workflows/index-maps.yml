@@ -1,0 +1,28 @@
+name: Index New Ranked 4K/7K Maps
+
+on:
+  schedule:
+    # Runs daily at 04:00 UTC — keeps chart indexing completely off the live 256-512 MB VPS
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      pages:
+        description: "Number of osu! beatmapset search pages (50 sets/page)"
+        default: "3"
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch, analyze, and upload new 4K/7K maps
+        env:
+          OSU_CLIENT_ID: ${{ secrets.OSU_CLIENT_ID }}
+          OSU_CLIENT_SECRET: ${{ secrets.OSU_CLIENT_SECRET }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          OSUPVM_API_URL: ${{ secrets.OSUPVM_API_URL }}
+        run: |
+          cargo run --release -p osupvm-indexer -- fetch-osu \
+            --pages "${{ github.event.inputs.pages || '3' }}" \
+            --api-url "$OSUPVM_API_URL/api/admin/maps/import"
