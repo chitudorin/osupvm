@@ -1110,7 +1110,7 @@ impl Db {
         for (bid, bsid, keys, artist, title, ver, creator, od, bpm, len, ln_r, sr, dom, sk) in templates {
             let sr: f64 = sr;
             for rate in rates {
-                let scaled_sr = (sr * rate.powf(1.38) * 100.0).round() / 100.0;
+                let scaled_sr = (sr * rate.powf(0.85) * 100.0).round() / 100.0;
                 let init_rating = crate::glicko2::star_to_rating(scaled_sr).round();
                 items.push(MapImportItem {
                     beatmap_id: bid,

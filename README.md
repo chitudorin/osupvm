@@ -78,7 +78,7 @@ Log in with your osu! account in the browser, click **Queue** (ranked) or **Prac
 Keep map seeding completely off your live server by running `osupvm-indexer` locally or via the included daily GitHub Action (`.github/workflows/index-maps.yml`). API uploads are automatically grouped by Firestore shard (`beatmap_id % 64`) so each shard document is written once per bulk upload:
 
 ```bash
-# Fetch ranked 4K & 7K maps from osu! API v2, analyze across lazer rates, and push to your live server
+# Fetch ranked 4K & 7K maps from osu! API v2, calculate exact osu!lazer stars across rates via rosu-pp, and push to your live server
 cargo run --release -p osupvm-indexer -- fetch-osu \
   --pages 10 \
   --sort plays_desc \
@@ -87,6 +87,11 @@ cargo run --release -p osupvm-indexer -- fetch-osu \
   --concurrency 10 \
   --rates 0.85,0.9,1.0,1.1,1.2,1.3 \
   --api-url https://your-domain.com/api/admin/maps/import
+
+# Recalculate exact osu!lazer star ratings (via rosu-pp) for all existing maps on a live server
+cargo run --release -p osupvm-indexer -- recalculate \
+  --api-url https://your-domain.com \
+  --only-outdated
 
 # Or import pre-computed ratings from ManiaScope (ms-calc) or XDC1 JSON
 cargo run --release -p osupvm-indexer -- import-external \

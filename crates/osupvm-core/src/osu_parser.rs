@@ -1,6 +1,40 @@
 use crate::glicko2::{star_to_rating, SkillVector};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use rosu_pp::{Beatmap as RosuBeatmap, Difficulty as RosuDifficulty};
 use serde::{Deserialize, Serialize};
+
+/// Compute exact osu!lazer star rating for a beatmap at the given playback `rate` using `rosu-pp`.
+pub fn calculate_lazer_stars(osu_text: &str, rate: f64) -> Result<f64> {
+    if !rate.is_finite() || rate <= 0.1 || rate > 3.0 {
+        bail!("invalid playback rate {rate}");
+    }
+    let map = RosuBeatmap::from_bytes(osu_text.as_bytes())
+        .context("failed to parse .osu with rosu-pp")?;
+    let attrs = RosuDifficulty::new().clock_rate(rate).calculate(&map);
+    let stars = attrs.stars();
+    if !stars.is_finite() || stars <= 0.0 {
+        bail!("rosu-pp returned invalid star rating {stars}");
+    }
+    Ok((stars * 100.0).round() / 100.0)
+}
+
+/// Compute exact osu!lazer star ratings for a beatmap across multiple playback `rates` (parsing `.osu` once).
+pub fn calculate_lazer_stars_batch(osu_text: &str, rates: &[f64]) -> Result<Vec<(f64, f64)>> {
+    let map = RosuBeatmap::from_bytes(osu_text.as_bytes())
+        .context("failed to parse .osu with rosu-pp")?;
+    let mut out = Vec::with_capacity(rates.len());
+    for &rate in rates {
+        if !rate.is_finite() || rate <= 0.1 || rate > 3.0 {
+            bail!("invalid playback rate {rate}");
+        }
+        let stars = RosuDifficulty::new().clock_rate(rate).calculate(&map).stars();
+        if !stars.is_finite() || stars <= 0.0 {
+            bail!("rosu-pp returned invalid star rating {stars} at rate {rate}");
+        }
+        out.push((rate, (stars * 100.0).round() / 100.0));
+    }
+    Ok(out)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Note {
@@ -46,8 +80,18 @@ pub struct ChartAnalysis {
 }
 
 /// Parse an osu!mania `.osu` file (4K or 7K) at a given playback `rate` (e.g. 0.8..=1.5)
-/// and compute its physical difficulty, 6-axis skill vector, and 1-second skill timeline.
+/// and compute its exact osu!lazer star rating (via `rosu-pp`), 6-axis skill vector, and 1-second skill timeline.
 pub fn parse_and_analyze_osu(text: &str, rate: f64) -> Result<ChartAnalysis> {
+    parse_and_analyze_osu_with_stars(text, rate, None)
+}
+
+/// Same as [`parse_and_analyze_osu`], accepting an optional precomputed osu!lazer star rating
+/// (e.g., from [`calculate_lazer_stars_batch`]) to avoid reparsing `.osu` with `rosu-pp` per rate.
+pub fn parse_and_analyze_osu_with_stars(
+    text: &str,
+    rate: f64,
+    precomputed_stars: Option<f64>,
+) -> Result<ChartAnalysis> {
     if !rate.is_finite() || rate <= 0.1 || rate > 3.0 {
         bail!("invalid playback rate {rate}");
     }
@@ -354,11 +398,17 @@ pub fn parse_and_analyze_osu(text: &str, rate: f64) -> Result<ChartAnalysis> {
     // Stamina factor: how well high strain sustains past 30s
     let active_bins = sorted_strains.iter().filter(|&&s| s > core_strain * 0.65).count();
     let stamina_score = (active_bins as f64 / 45.0).clamp(0.0, 2.5) * core_strain * 0.25;
-    let key_factor = if keys == 7 { 1.12 } else { 1.0 };
-    let od_factor = 1.0 + (od - 8.0) * 0.025;
-    let estimated_stars =
-        ((core_strain.powf(0.62) * 0.56 * key_factor * od_factor) + (drain_sec / 180.0).ln_1p() * 0.15)
-            .clamp(0.4, 13.5);
+    let estimated_stars = precomputed_stars
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|s| (s * 100.0).round() / 100.0)
+        .or_else(|| calculate_lazer_stars(text, rate).ok())
+        .unwrap_or_else(|| {
+            let key_factor = if keys == 7 { 1.12 } else { 1.0 };
+            let od_factor = 1.0 + (od - 8.0) * 0.025;
+            let fallback = (core_strain.powf(0.62) * 0.56 * key_factor * od_factor)
+                + (drain_sec / 180.0).ln_1p() * 0.15;
+            (fallback.clamp(0.4, 13.5) * 100.0).round() / 100.0
+        });
 
     let skills = SkillVector {
         stream: acc_stream,
@@ -431,5 +481,35 @@ mod tests {
         assert_eq!(nm.note_count, 80);
         assert!(dt.estimated_stars > nm.estimated_stars);
         assert!(dt.avg_nps > nm.avg_nps);
+    }
+
+    #[test]
+    fn batch_lazer_stars_matches_single_and_is_monotonic() {
+        let mut chart = String::from(
+            "osu file format v14\n[General]\nMode: 3\n[Metadata]\nTitle:Test Stream\nArtist:Demo\nCreator:Mapper\nVersion:4K Hard\n[Difficulty]\nCircleSize:4\nOverallDifficulty:8\n[TimingPoints]\n0,333.33,4,1,0,100,1,0\n[HitObjects]\n",
+        );
+        let xs = [64, 192, 320, 448];
+        for i in 0..600 {
+            let x = xs[i % 4];
+            let t = 1000 + i * 100;
+            chart.push_str(&format!("{x},192,{t},1,0,0:0:0:0:\n"));
+        }
+        let rates = [0.85, 0.9, 1.0, 1.1, 1.2, 1.3];
+        let batch = calculate_lazer_stars_batch(&chart, &rates).unwrap();
+        assert_eq!(batch.len(), rates.len());
+        for w in batch.windows(2) {
+            assert!(
+                w[1].1 > w[0].1,
+                "expected stars at {}x ({}) > {}x ({})",
+                w[1].0,
+                w[1].1,
+                w[0].0,
+                w[0].1
+            );
+        }
+        for &(rate, stars) in &batch {
+            let single = calculate_lazer_stars(&chart, rate).unwrap();
+            assert!((single - stars).abs() < 1e-9);
+        }
     }
 }

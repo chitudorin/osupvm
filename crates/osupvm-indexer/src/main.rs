@@ -1,9 +1,10 @@
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use osupvm_core::db::{Db, MapImportItem};
+use osupvm_core::db::{Db, MapImportItem, MapRow};
 use osupvm_core::glicko2::{dan_to_rating, star_to_rating, SkillVector};
-use osupvm_core::osu_parser::parse_and_analyze_osu;
+use osupvm_core::osu_parser::{calculate_lazer_stars_batch, parse_and_analyze_osu_with_stars};
 use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -80,6 +81,30 @@ enum Command {
         api_url: Option<String>,
         #[arg(long, env = "ADMIN_TOKEN", hide_env_values = true)]
         admin_token: Option<String>,
+    },
+    /// Recalculate exact osu!lazer star ratings (via rosu-pp) for all maps in SQLite or on a live osuPvM server.
+    Recalculate {
+        /// SQLite DB path to read/update directly
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Live osuPvM server base URL (e.g. https://osupvm.example.com) or /api/admin/maps/import URL
+        #[arg(long)]
+        api_url: Option<String>,
+        /// Bearer token for --api-url
+        #[arg(long, env = "ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: Option<String>,
+        /// Optional local directory to cache downloaded .osu files
+        #[arg(long)]
+        charts_dir: Option<PathBuf>,
+        /// Concurrent .osu chart fetches (keep modest to stay polite to osu.ppy.sh)
+        #[arg(long, default_value_t = 6)]
+        concurrency: usize,
+        /// Optional maximum number of beatmaps to process in this pass (0 = unlimited)
+        #[arg(long, default_value_t = 0)]
+        max_maps: usize,
+        /// Only recalculate beatmaps whose seed_source is not yet "rosu-pp"
+        #[arg(long, default_value_t = false)]
+        only_outdated: bool,
     },
 }
 
@@ -173,8 +198,16 @@ async fn main() -> Result<()> {
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("0");
                 let beatmap_id: i64 = stem.parse().unwrap_or(0);
                 let text = std::fs::read_to_string(&path)?;
+                let exact_stars: HashMap<i32, f64> =
+                    calculate_lazer_stars_batch(&text, &rate_list)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(r, s)| ((r * 100.0).round() as i32, s))
+                        .collect();
                 for &r in &rate_list {
-                    if let Ok(a) = parse_and_analyze_osu(&text, r) {
+                    let rate_key = (r * 100.0).round() as i32;
+                    let pre = exact_stars.get(&rate_key).copied();
+                    if let Ok(a) = parse_and_analyze_osu_with_stars(&text, r, pre) {
                         if a.drain_sec >= 60.0 && a.drain_sec <= 360.0 {
                             items.push(MapImportItem {
                                 beatmap_id,
@@ -193,7 +226,7 @@ async fn main() -> Result<()> {
                                 initial_rating: a.initial_rating,
                                 dominant_skill: a.dominant_skill,
                                 skills: a.skills,
-                                seed_source: "osupvm-builtin".into(),
+                                seed_source: if pre.is_some() { "rosu-pp" } else { "osupvm-builtin" }.into(),
                             });
                         }
                     }
@@ -329,29 +362,29 @@ async fn main() -> Result<()> {
                         let osu_url = format!("https://osu.ppy.sh/osu/{bid}");
                         let mut out = Vec::new();
                         let mut status_code = 0u16;
-                        for attempt in 0..2 {
+                        for attempt in 0..4 {
                             match http_c.get(&osu_url).send().await {
                                 Ok(r) => {
                                     status_code = r.status().as_u16();
                                     if r.status().is_success() {
                                         if let Ok(text) = r.text().await {
-                                            // Anchor 1.0x to osu! API's official difficulty_rating
-                                            // and scale custom rates proportionally via physical strain ratio
-                                            let base_est = parse_and_analyze_osu(&text, 1.0)
-                                                .ok()
-                                                .map(|b| b.estimated_stars)
-                                                .unwrap_or(0.0);
+                                            // Compute exact osu!lazer star rating for every playback rate via rosu-pp
+                                            let exact_stars: HashMap<i32, f64> =
+                                                calculate_lazer_stars_batch(&text, &rates_c)
+                                                    .unwrap_or_default()
+                                                    .into_iter()
+                                                    .map(|(r, s)| ((r * 100.0).round() as i32, s))
+                                                    .collect();
                                             for &rate in rates_c.iter() {
-                                                if let Ok(a) = parse_and_analyze_osu(&text, rate) {
-                                                    let stars = if official_sr > 0.05 && base_est > 0.05 {
-                                                        let scaled = if (rate - 1.0).abs() < 0.005 {
-                                                            official_sr
-                                                        } else {
-                                                            official_sr * (a.estimated_stars / base_est)
-                                                        };
-                                                        ((scaled.clamp(0.2, 15.0)) * 100.0).round() / 100.0
+                                                let rate_key = (rate * 100.0).round() as i32;
+                                                let pre = exact_stars.get(&rate_key).copied();
+                                                if let Ok(a) = parse_and_analyze_osu_with_stars(&text, rate, pre) {
+                                                    let (stars, seed_source) = if let Some(s) = pre {
+                                                        (s, "rosu-pp")
+                                                    } else if official_sr > 0.05 && (rate - 1.0).abs() < 0.005 {
+                                                        ((official_sr * 100.0).round() / 100.0, "osu-sr-anchored")
                                                     } else {
-                                                        a.estimated_stars
+                                                        (a.estimated_stars, "osupvm-builtin")
                                                     };
                                                     let initial_rating = star_to_rating(stars).round();
                                                     out.push(MapImportItem {
@@ -371,14 +404,15 @@ async fn main() -> Result<()> {
                                                         initial_rating,
                                                         dominant_skill: a.dominant_skill,
                                                         skills: a.skills,
-                                                        seed_source: "osu-sr-anchored".into(),
+                                                        seed_source: seed_source.into(),
                                                     });
                                                 }
                                             }
                                         }
                                         break;
-                                    } else if status_code == 429 && attempt == 0 {
-                                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                    } else if status_code == 429 && attempt < 3 {
+                                        let backoff_ms = 1500u64 * (1u64 << attempt);
+                                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                                         continue;
                                     } else {
                                         break;
@@ -484,9 +518,232 @@ async fn main() -> Result<()> {
             tracing::info!("Parsed {} external rating entries (ms-calc / XDC1)", items.len());
             deliver_items(&items, db, api_url, admin_token).await?;
         }
+
+        Command::Recalculate {
+            db,
+            api_url,
+            admin_token,
+            charts_dir,
+            concurrency,
+            max_maps,
+            only_outdated,
+        } => {
+            if db.is_none() && api_url.is_none() {
+                bail!("provide at least one of --db or --api-url");
+            }
+            if let Some(ref dir) = charts_dir {
+                std::fs::create_dir_all(dir)?;
+            }
+
+            let http = reqwest::Client::builder()
+                .user_agent("osuPvM-Indexer/0.1")
+                .timeout(std::time::Duration::from_secs(30))
+                .build()?;
+
+            let import_url = api_url.as_ref().map(|u| normalize_import_url(u));
+            let export_url = api_url.as_ref().map(|u| normalize_export_url(u));
+
+            let existing_rows: Vec<MapRow> = if let Some(ref db_path) = db {
+                let conn = Db::open(db_path)?;
+                conn.export_all_maps()?
+            } else {
+                let url = export_url.as_ref().unwrap();
+                let token = admin_token
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("--admin-token required for --api-url"))?;
+                tracing::info!("Exporting existing maps from {url}...");
+                http.get(url)
+                    .bearer_auth(token)
+                    .timeout(std::time::Duration::from_secs(120))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?
+            };
+
+            let mut by_beatmap: BTreeMap<i64, Vec<MapRow>> = BTreeMap::new();
+            for row in existing_rows {
+                by_beatmap.entry(row.beatmap_id).or_default().push(row);
+            }
+
+            let mut work: Vec<(i64, Vec<MapRow>)> = by_beatmap
+                .into_iter()
+                .filter(|(_, rows)| {
+                    !only_outdated || rows.iter().any(|r| r.seed_source != "rosu-pp")
+                })
+                .collect();
+            if max_maps > 0 && work.len() > max_maps {
+                work.truncate(max_maps);
+            }
+            let total = work.len();
+            tracing::info!(
+                "Recalculating exact osu!lazer star ratings via rosu-pp for {total} beatmaps (concurrency={concurrency}, only_outdated={only_outdated})..."
+            );
+            if total == 0 {
+                return Ok(());
+            }
+
+            let sem = Arc::new(Semaphore::new(concurrency.clamp(1, 16)));
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<MapImportItem>, u16)>(128);
+            let http_spawn = http.clone();
+            let charts_spawn = charts_dir.map(Arc::new);
+            tokio::spawn(async move {
+                for (bid, rows) in work.drain(..) {
+                    let Ok(permit) = sem.clone().acquire_owned().await else {
+                        break;
+                    };
+                    let http_c = http_spawn.clone();
+                    let charts_c = charts_spawn.clone();
+                    let tx_c = tx.clone();
+                    tokio::spawn(async move {
+                        let cache_path = charts_c.as_ref().map(|d| d.join(format!("{bid}.osu")));
+                        let mut status_code = 0u16;
+                        let mut fetched_from_net = false;
+                        let osu_text: Option<String> = if let Some(ref p) = cache_path {
+                            std::fs::read_to_string(p).ok().filter(|s| !s.trim().is_empty())
+                        } else {
+                            None
+                        };
+
+                        let osu_text = match osu_text {
+                            Some(t) => Some(t),
+                            None => {
+                                fetched_from_net = true;
+                                let osu_url = format!("https://osu.ppy.sh/osu/{bid}");
+                                let mut got = None;
+                                for attempt in 0..5 {
+                                    match http_c.get(&osu_url).send().await {
+                                        Ok(r) => {
+                                            status_code = r.status().as_u16();
+                                            if r.status().is_success() {
+                                                if let Ok(t) = r.text().await {
+                                                    if let Some(ref p) = cache_path {
+                                                        let _ = std::fs::write(p, &t);
+                                                    }
+                                                    got = Some(t);
+                                                }
+                                                break;
+                                            } else if (status_code == 429 || status_code >= 500) && attempt < 4 {
+                                                let backoff_ms = 2000u64 * (1u64 << attempt);
+                                                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                                                continue;
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) if attempt < 2 => {
+                                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                            continue;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                got
+                            }
+                        };
+
+                        let mut out = Vec::new();
+                        if let Some(text) = osu_text {
+                            let rates: Vec<f64> = rows.iter().map(|r| r.rate).collect();
+                            if let Ok(computed) = calculate_lazer_stars_batch(&text, &rates) {
+                                let star_map: HashMap<i32, f64> = computed
+                                    .into_iter()
+                                    .map(|(r, s)| ((r * 100.0).round() as i32, s))
+                                    .collect();
+                                for r in rows {
+                                    let rk = (r.rate * 100.0).round() as i32;
+                                    if let Some(&stars) = star_map.get(&rk) {
+                                        let initial_rating = star_to_rating(stars).round();
+                                        out.push(MapImportItem {
+                                            beatmap_id: r.beatmap_id,
+                                            beatmapset_id: r.beatmapset_id,
+                                            rate: r.rate,
+                                            keys: r.keys,
+                                            artist: r.artist,
+                                            title: r.title,
+                                            version: r.version,
+                                            creator: r.creator,
+                                            od: r.od,
+                                            bpm: r.bpm,
+                                            length_sec: r.length_sec,
+                                            ln_ratio: r.ln_ratio,
+                                            stars,
+                                            initial_rating,
+                                            dominant_skill: r.dominant_skill,
+                                            skills: r.skills,
+                                            seed_source: "rosu-pp".into(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        if fetched_from_net {
+                            tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                        }
+                        drop(permit);
+                        let _ = tx_c.send((out, status_code)).await;
+                    });
+                }
+            });
+
+            let mut updated_items = Vec::new();
+            let mut done = 0usize;
+            let mut ok_maps = 0usize;
+            let mut rate_limited = 0usize;
+            let mut failed = 0usize;
+            while let Some((v, code)) = rx.recv().await {
+                done += 1;
+                if !v.is_empty() {
+                    ok_maps += 1;
+                    updated_items.extend(v);
+                } else if code == 429 {
+                    rate_limited += 1;
+                } else {
+                    failed += 1;
+                }
+                if done % 100 == 0 || done == total {
+                    tracing::info!(
+                        "Recalculate progress: {done}/{total} beatmaps (ok={ok_maps}, 429={rate_limited}, failed={failed}, rows={})",
+                        updated_items.len()
+                    );
+                }
+            }
+
+            if !updated_items.is_empty() {
+                deliver_items(&updated_items, db, import_url, admin_token).await?;
+            }
+            tracing::info!(
+                "Recalculate complete: {ok_maps}/{total} beatmaps updated ({} map-rate rows, 429={rate_limited}, failed={failed})",
+                updated_items.len()
+            );
+        }
     }
 
     Ok(())
+}
+
+fn normalize_import_url(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    if trimmed.ends_with("/api/admin/maps/import") {
+        trimmed.to_string()
+    } else if let Some(base) = trimmed.strip_suffix("/api/admin/maps/export") {
+        format!("{base}/api/admin/maps/import")
+    } else {
+        format!("{trimmed}/api/admin/maps/import")
+    }
+}
+
+fn normalize_export_url(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    if trimmed.ends_with("/api/admin/maps/export") {
+        trimmed.to_string()
+    } else if let Some(base) = trimmed.strip_suffix("/api/admin/maps/import") {
+        format!("{base}/api/admin/maps/export")
+    } else {
+        format!("{trimmed}/api/admin/maps/export")
+    }
 }
 
 fn parse_rates(s: &str) -> Result<Vec<f64>> {
