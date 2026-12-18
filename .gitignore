@@ -9,3 +9,4 @@ data/
 charts/
 /server
 .firebaserc
+.cache/

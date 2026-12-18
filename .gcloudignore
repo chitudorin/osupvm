@@ -18,3 +18,4 @@ charts/
 README.md
 LICENSE
 NOTICE
+.cache/

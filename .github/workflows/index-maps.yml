@@ -2,13 +2,23 @@ name: Index New Ranked 4K/7K Maps
 
 on:
   schedule:
-    # Runs daily at 04:00 UTC — keeps chart indexing completely off the live 256-512 MB VPS
+    # Runs daily at 04:00 UTC — keeps chart indexing completely off the live 256-512 MB VPS/Cloud Run container
     - cron: "0 4 * * *"
   workflow_dispatch:
     inputs:
+      mode:
+        description: "Indexing mode: fetch (new maps) or recalculate (re-seed outdated maps)"
+        type: choice
+        options:
+          - fetch
+          - recalculate
+        default: "fetch"
       pages:
-        description: "Number of osu! beatmapset search pages (50 sets/page)"
+        description: "Number of osu! beatmapset search pages (50 sets/page, fetch mode)"
         default: "3"
+      max_maps:
+        description: "Maximum beatmaps to process (0 = unlimited)"
+        default: "0"
 
 jobs:
   index:
@@ -16,7 +26,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            .cache
+          key: indexer-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/osupvm-indexer/cpp/**') }}
+          restore-keys: |
+            indexer-${{ runner.os }}-
       - name: Fetch, analyze, and upload new 4K/7K maps
+        if: ${{ inputs.mode != 'recalculate' }}
         env:
           OSU_CLIENT_ID: ${{ secrets.OSU_CLIENT_ID }}
           OSU_CLIENT_SECRET: ${{ secrets.OSU_CLIENT_SECRET }}
@@ -25,4 +46,21 @@ jobs:
         run: |
           cargo run --release -p osupvm-indexer -- fetch-osu \
             --pages "${{ github.event.inputs.pages || '3' }}" \
+            --max-maps "${{ github.event.inputs.max_maps || '0' }}" \
+            --maniascope-public auto \
+            --calibrate-scores \
             --api-url "$OSUPVM_API_URL/api/admin/maps/import"
+      - name: Recalculate outdated maps on live server
+        if: ${{ inputs.mode == 'recalculate' }}
+        env:
+          OSU_CLIENT_ID: ${{ secrets.OSU_CLIENT_ID }}
+          OSU_CLIENT_SECRET: ${{ secrets.OSU_CLIENT_SECRET }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          OSUPVM_API_URL: ${{ secrets.OSUPVM_API_URL }}
+        run: |
+          cargo run --release -p osupvm-indexer -- recalculate \
+            --only-outdated \
+            --max-maps "${{ github.event.inputs.max_maps || '0' }}" \
+            --maniascope-public auto \
+            --calibrate-scores \
+            --api-url "$OSUPVM_API_URL"

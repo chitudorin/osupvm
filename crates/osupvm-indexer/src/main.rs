@@ -1,8 +1,15 @@
+mod empirical;
+mod proj7k;
+mod seeder;
+mod xdc1;
+
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
+use empirical::{load_or_fetch_maniascope, EmpiricalStore, LiveBeatmapScore, LiveEmpiricalHint};
 use osupvm_core::db::{Db, MapImportItem, MapRow};
 use osupvm_core::glicko2::{dan_to_rating, star_to_rating, SkillVector};
-use osupvm_core::osu_parser::{calculate_lazer_stars_batch, parse_and_analyze_osu_with_stars};
+use osupvm_core::mods::LazerMod;
+use seeder::{ChartSeeder, CURRENT_SEED_PREFIX};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -35,6 +42,18 @@ enum Command {
         /// Bearer token for --api-url
         #[arg(long, env = "ADMIN_TOKEN", hide_env_values = true)]
         admin_token: Option<String>,
+        /// ManiaScope empirical population bundle: "auto", "off", or path to .msp/.json
+        #[arg(long, default_value = "auto")]
+        maniascope_public: String,
+        /// Optional custom empirical Elo residual JSON file
+        #[arg(long)]
+        empirical_json: Option<PathBuf>,
+        /// Disable XDC1/Proj7k secondary ensemble blending
+        #[arg(long, default_value_t = false)]
+        no_ensemble: bool,
+        /// Directory to cache ManiaScope empirical header JSON
+        #[arg(long, default_value = ".cache")]
+        cache_dir: PathBuf,
     },
     /// Fetch ranked/loved 4K & 7K mania beatmaps via osu! API v2, download .osu text, analyze, and import.
     FetchOsu {
@@ -69,6 +88,21 @@ enum Command {
         osu_client_id: String,
         #[arg(long, env = "OSU_CLIENT_SECRET", hide_env_values = true)]
         osu_client_secret: String,
+        /// ManiaScope empirical population bundle: "auto", "off", or path to .msp/.json
+        #[arg(long, default_value = "auto")]
+        maniascope_public: String,
+        /// Optional custom empirical Elo residual JSON file
+        #[arg(long)]
+        empirical_json: Option<PathBuf>,
+        /// Disable XDC1/Proj7k secondary ensemble blending
+        #[arg(long, default_value_t = false)]
+        no_ensemble: bool,
+        /// Calibrate unseen maps using live osu! API beatmap scores & pass-rates
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true")]
+        calibrate_scores: bool,
+        /// Directory to cache ManiaScope empirical header JSON
+        #[arg(long, default_value = ".cache")]
+        cache_dir: PathBuf,
     },
     /// Import pre-computed ManiaScope (ms-calc) or XDC1 JSON ratings into SQLite or live API.
     ImportExternal {
@@ -82,7 +116,7 @@ enum Command {
         #[arg(long, env = "ADMIN_TOKEN", hide_env_values = true)]
         admin_token: Option<String>,
     },
-    /// Recalculate exact osu!lazer star ratings (via rosu-pp) for all maps in SQLite or on a live osuPvM server.
+    /// Recalculate initial ratings (ms-calc + XDC1/Proj7k + empirical + rosu-pp stars) for maps in SQLite or live server.
     Recalculate {
         /// SQLite DB path to read/update directly
         #[arg(long)]
@@ -102,9 +136,28 @@ enum Command {
         /// Optional maximum number of beatmaps to process in this pass (0 = unlimited)
         #[arg(long, default_value_t = 0)]
         max_maps: usize,
-        /// Only recalculate beatmaps whose seed_source is not yet "rosu-pp"
+        /// Only recalculate beatmaps whose seed_source does not yet start with ms-calc-v2
         #[arg(long, default_value_t = false)]
         only_outdated: bool,
+        /// ManiaScope empirical population bundle: "auto", "off", or path to .msp/.json
+        #[arg(long, default_value = "auto")]
+        maniascope_public: String,
+        /// Optional custom empirical Elo residual JSON file
+        #[arg(long)]
+        empirical_json: Option<PathBuf>,
+        /// Disable XDC1/Proj7k secondary ensemble blending
+        #[arg(long, default_value_t = false)]
+        no_ensemble: bool,
+        /// Calibrate maps missing from ManiaScope public data using osu! API v2 scores
+        #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true")]
+        calibrate_scores: bool,
+        #[arg(long, env = "OSU_CLIENT_ID")]
+        osu_client_id: Option<String>,
+        #[arg(long, env = "OSU_CLIENT_SECRET", hide_env_values = true)]
+        osu_client_secret: Option<String>,
+        /// Directory to cache ManiaScope empirical header JSON
+        #[arg(long, default_value = ".cache")]
+        cache_dir: PathBuf,
     },
 }
 
@@ -128,6 +181,10 @@ struct ExternalRatingEntry {
     ln_ratio: f64,
     stars: Option<f64>,
     dan: Option<f64>,
+    #[serde(default)]
+    initial_rd: Option<f64>,
+    #[serde(default)]
+    seed_rating: Option<f64>,
     #[serde(default)]
     dominant_skill: Option<String>,
     #[serde(default)]
@@ -170,6 +227,163 @@ struct OsuBeatmap {
     version: String,
     #[serde(default)]
     difficulty_rating: f64,
+    #[serde(default)]
+    playcount: i64,
+    #[serde(default)]
+    passcount: i64,
+}
+
+#[derive(Deserialize)]
+struct BatchBeatmapsResp {
+    #[serde(default)]
+    beatmaps: Vec<BatchBeatmapStats>,
+}
+
+#[derive(Deserialize)]
+struct BatchBeatmapStats {
+    id: i64,
+    #[serde(default)]
+    playcount: i64,
+    #[serde(default)]
+    passcount: i64,
+}
+
+#[derive(Deserialize)]
+struct BeatmapScoresResp {
+    #[serde(default)]
+    scores: Vec<ApiBeatmapScore>,
+}
+
+#[derive(Deserialize)]
+struct ApiBeatmapScore {
+    accuracy: f64,
+    #[serde(default)]
+    mods: Vec<LazerMod>,
+}
+
+async fn init_seeder(
+    maniascope_public: &str,
+    empirical_json: Option<&PathBuf>,
+    no_ensemble: bool,
+    cache_dir: &PathBuf,
+) -> (Arc<ChartSeeder>, Option<Arc<EmpiricalStore>>) {
+    let mut store = match load_or_fetch_maniascope(maniascope_public, ms_calc::CALC_ID, cache_dir).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("ManiaScope empirical bundle unavailable ({e}); continuing without it");
+            None
+        }
+    };
+
+    if let Some(path) = empirical_json {
+        let mut s = store.unwrap_or_default();
+        match s.merge_empirical_json(path) {
+            Ok(n) => tracing::info!("Loaded {n} custom empirical entries from {}", path.display()),
+            Err(e) => tracing::warn!("Failed loading {}: {e}", path.display()),
+        }
+        store = Some(s);
+    }
+
+    let emp_arc = store.map(Arc::new);
+    let seeder = Arc::new(ChartSeeder::new(emp_arc.clone(), !no_ensemble));
+    (seeder, emp_arc)
+}
+
+async fn fetch_osu_app_token(http: &reqwest::Client, client_id: &str, client_secret: &str) -> Result<String> {
+    let tok: TokenResp = http
+        .post("https://osu.ppy.sh/oauth/token")
+        .json(&serde_json::json!({
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "grant_type": "client_credentials",
+            "scope": "public",
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(tok.access_token)
+}
+
+async fn fetch_beatmap_scores_hint(
+    http: &reqwest::Client,
+    token: &str,
+    beatmap_id: i64,
+    playcount: i64,
+    passcount: i64,
+) -> Option<LiveEmpiricalHint> {
+    let url = format!("https://osu.ppy.sh/api/v2/beatmaps/{beatmap_id}/scores?mode=mania");
+    for attempt in 0..3 {
+        let res = match http
+            .get(&url)
+            .bearer_auth(token)
+            .header("x-api-version", "20240529")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
+        if res.status().as_u16() == 429 && attempt < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(1200 * (1u64 << attempt))).await;
+            continue;
+        }
+        if !res.status().is_success() {
+            return None;
+        }
+        if let Ok(parsed) = res.json::<BeatmapScoresResp>().await {
+            let scores = parsed
+                .scores
+                .into_iter()
+                .map(|s| LiveBeatmapScore {
+                    accuracy: s.accuracy,
+                    mods: s.mods,
+                })
+                .collect();
+            return Some(LiveEmpiricalHint {
+                playcount,
+                passcount,
+                scores,
+            });
+        }
+        return None;
+    }
+    None
+}
+
+async fn fetch_batch_playcounts(
+    http: &reqwest::Client,
+    token: &str,
+    ids: &[i64],
+) -> HashMap<i64, (i64, i64)> {
+    let mut out = HashMap::new();
+    for chunk in ids.chunks(50) {
+        let mut url = String::from("https://osu.ppy.sh/api/v2/beatmaps?");
+        for (i, bid) in chunk.iter().enumerate() {
+            if i > 0 {
+                url.push('&');
+            }
+            url.push_str(&format!("ids[]={bid}"));
+        }
+        if let Ok(resp) = http
+            .get(&url)
+            .bearer_auth(token)
+            .header("x-api-version", "20240529")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(parsed) = resp.json::<BatchBeatmapsResp>().await {
+                    for bm in parsed.beatmaps {
+                        out.insert(bm.id, (bm.playcount, bm.passcount));
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
+    out
 }
 
 #[tokio::main]
@@ -187,8 +401,20 @@ async fn main() -> Result<()> {
             db,
             api_url,
             admin_token,
+            maniascope_public,
+            empirical_json,
+            no_ensemble,
+            cache_dir,
         } => {
             let rate_list = parse_rates(&rates)?;
+            let (seeder, _) = init_seeder(
+                &maniascope_public,
+                empirical_json.as_ref(),
+                no_ensemble,
+                &cache_dir,
+            )
+            .await;
+
             let mut items = Vec::new();
             for entry in std::fs::read_dir(&dir)? {
                 let path = entry?.path();
@@ -198,36 +424,10 @@ async fn main() -> Result<()> {
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("0");
                 let beatmap_id: i64 = stem.parse().unwrap_or(0);
                 let text = std::fs::read_to_string(&path)?;
-                let exact_stars: HashMap<i32, f64> =
-                    calculate_lazer_stars_batch(&text, &rate_list)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|(r, s)| ((r * 100.0).round() as i32, s))
-                        .collect();
-                for &r in &rate_list {
-                    let rate_key = (r * 100.0).round() as i32;
-                    let pre = exact_stars.get(&rate_key).copied();
-                    if let Ok(a) = parse_and_analyze_osu_with_stars(&text, r, pre) {
-                        if a.drain_sec >= 60.0 && a.drain_sec <= 360.0 {
-                            items.push(MapImportItem {
-                                beatmap_id,
-                                beatmapset_id: beatmap_id,
-                                rate: r,
-                                keys: a.keys,
-                                artist: a.artist,
-                                title: a.title,
-                                version: a.version,
-                                creator: a.creator,
-                                od: a.od,
-                                bpm: a.bpm,
-                                length_sec: a.drain_sec,
-                                ln_ratio: a.ln_ratio,
-                                stars: a.estimated_stars,
-                                initial_rating: a.initial_rating,
-                                dominant_skill: a.dominant_skill,
-                                skills: a.skills,
-                                seed_source: if pre.is_some() { "rosu-pp" } else { "osupvm-builtin" }.into(),
-                            });
+                if let Ok(seeded) = seeder.seed_beatmap_rates(beatmap_id, &text, &rate_list, None, None) {
+                    for r in seeded {
+                        if r.length_sec >= 60.0 && r.length_sec <= 360.0 {
+                            items.push(r.into_import_item(beatmap_id, beatmap_id));
                         }
                     }
                 }
@@ -248,8 +448,21 @@ async fn main() -> Result<()> {
             admin_token,
             osu_client_id,
             osu_client_secret,
+            maniascope_public,
+            empirical_json,
+            no_ensemble,
+            calibrate_scores,
+            cache_dir,
         } => {
             let rate_list = Arc::new(parse_rates(&rates)?);
+            let (seeder, empirical_store) = init_seeder(
+                &maniascope_public,
+                empirical_json.as_ref(),
+                no_ensemble,
+                &cache_dir,
+            )
+            .await;
+
             let mut existing_ids = std::collections::HashSet::new();
             if let Some(ref db_path) = db {
                 if let Ok(conn) = Db::open(db_path) {
@@ -263,25 +476,13 @@ async fn main() -> Result<()> {
             }
 
             let http = reqwest::Client::builder()
-                .user_agent("osuPvM-Indexer/0.1")
+                .user_agent("osuPvM-Indexer/0.2")
                 .timeout(std::time::Duration::from_secs(20))
                 .build()?;
-            let tok: TokenResp = http
-                .post("https://osu.ppy.sh/oauth/token")
-                .json(&serde_json::json!({
-                    "client_id": osu_client_id,
-                    "client_secret": osu_client_secret,
-                    "grant_type": "client_credentials",
-                    "scope": "public",
-                }))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+            let access_token = fetch_osu_app_token(&http, &osu_client_id, &osu_client_secret).await?;
 
             // Collect candidate beatmaps across pages first (deduped + skip already indexed)
-            let mut candidates: Vec<(i64, i64, String, String, String, String, f64)> = Vec::new();
+            let mut candidates: Vec<(i64, i64, String, String, String, String, f64, i64, i64)> = Vec::new();
             let mut seen_ids = existing_ids;
             let mut cursor: Option<String> = None;
             for page in 0..pages {
@@ -298,7 +499,7 @@ async fn main() -> Result<()> {
                 }
                 let resp: SearchResp = http
                     .get(&url)
-                    .bearer_auth(&tok.access_token)
+                    .bearer_auth(&access_token)
                     .send()
                     .await?
                     .error_for_status()?
@@ -326,6 +527,8 @@ async fn main() -> Result<()> {
                             bm.version.clone(),
                             set.creator.clone(),
                             bm.difficulty_rating,
+                            bm.playcount,
+                            bm.passcount,
                         ));
                         if max_maps > 0 && candidates.len() >= max_maps {
                             break;
@@ -350,13 +553,19 @@ async fn main() -> Result<()> {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<MapImportItem>, u16)>(128);
             let http_spawn = http.clone();
             let rates_spawn = rate_list.clone();
+            let seeder_spawn = seeder.clone();
+            let emp_spawn = empirical_store.clone();
+            let token_spawn = Arc::new(access_token);
             tokio::spawn(async move {
-                for (bid, bsid, artist, title, version, creator, official_sr) in candidates {
+                for (bid, bsid, artist, title, version, creator, official_sr, playcount, passcount) in candidates {
                     let Ok(permit) = sem.clone().acquire_owned().await else {
                         break;
                     };
                     let http_c = http_spawn.clone();
                     let rates_c = rates_spawn.clone();
+                    let seeder_c = seeder_spawn.clone();
+                    let emp_c = emp_spawn.clone();
+                    let tok_c = token_spawn.clone();
                     let tx_c = tx.clone();
                     tokio::spawn(async move {
                         let osu_url = format!("https://osu.ppy.sh/osu/{bid}");
@@ -368,44 +577,45 @@ async fn main() -> Result<()> {
                                     status_code = r.status().as_u16();
                                     if r.status().is_success() {
                                         if let Ok(text) = r.text().await {
-                                            // Compute exact osu!lazer star rating for every playback rate via rosu-pp
-                                            let exact_stars: HashMap<i32, f64> =
-                                                calculate_lazer_stars_batch(&text, &rates_c)
-                                                    .unwrap_or_default()
-                                                    .into_iter()
-                                                    .map(|(r, s)| ((r * 100.0).round() as i32, s))
-                                                    .collect();
-                                            for &rate in rates_c.iter() {
-                                                let rate_key = (rate * 100.0).round() as i32;
-                                                let pre = exact_stars.get(&rate_key).copied();
-                                                if let Ok(a) = parse_and_analyze_osu_with_stars(&text, rate, pre) {
-                                                    let (stars, seed_source) = if let Some(s) = pre {
-                                                        (s, "rosu-pp")
-                                                    } else if official_sr > 0.05 && (rate - 1.0).abs() < 0.005 {
-                                                        ((official_sr * 100.0).round() / 100.0, "osu-sr-anchored")
-                                                    } else {
-                                                        (a.estimated_stars, "osupvm-builtin")
-                                                    };
-                                                    let initial_rating = star_to_rating(stars).round();
-                                                    out.push(MapImportItem {
-                                                        beatmap_id: bid,
-                                                        beatmapset_id: bsid,
-                                                        rate,
-                                                        keys: a.keys,
-                                                        artist: artist.clone(),
-                                                        title: title.clone(),
-                                                        version: version.clone(),
-                                                        creator: creator.clone(),
-                                                        od: a.od,
-                                                        bpm: a.bpm,
-                                                        length_sec: a.drain_sec,
-                                                        ln_ratio: a.ln_ratio,
-                                                        stars,
-                                                        initial_rating,
-                                                        dominant_skill: a.dominant_skill,
-                                                        skills: a.skills,
-                                                        seed_source: seed_source.into(),
-                                                    });
+                                            let in_msp = emp_c.as_ref().is_some_and(|e| {
+                                                e.mb.contains_key(&bid)
+                                                    || e.mbr.contains_key(&bid)
+                                                    || e.direct_elo.contains_key(&bid)
+                                            });
+                                            let live_hint = if calibrate_scores && !in_msp {
+                                                fetch_beatmap_scores_hint(
+                                                    &http_c,
+                                                    &tok_c,
+                                                    bid,
+                                                    playcount,
+                                                    passcount,
+                                                )
+                                                .await
+                                            } else {
+                                                None
+                                            };
+
+                                            if let Ok(seeded) = seeder_c.seed_beatmap_rates(
+                                                bid,
+                                                &text,
+                                                &rates_c,
+                                                Some(official_sr),
+                                                live_hint.as_ref(),
+                                            ) {
+                                                for mut sr in seeded {
+                                                    if !artist.is_empty() {
+                                                        sr.artist = artist.clone();
+                                                    }
+                                                    if !title.is_empty() {
+                                                        sr.title = title.clone();
+                                                    }
+                                                    if !version.is_empty() {
+                                                        sr.version = version.clone();
+                                                    }
+                                                    if !creator.is_empty() {
+                                                        sr.creator = creator.clone();
+                                                    }
+                                                    out.push(sr.into_import_item(bid, bsid));
                                                 }
                                             }
                                         }
@@ -510,12 +720,14 @@ async fn main() -> Result<()> {
                     ln_ratio: e.ln_ratio,
                     stars: e.stars.unwrap_or(0.0),
                     initial_rating,
+                    initial_rd: e.initial_rd,
+                    seed_rating: e.seed_rating,
                     dominant_skill: dominant,
                     skills,
                     seed_source: e.seed_source,
                 });
             }
-            tracing::info!("Parsed {} external rating entries (ms-calc / XDC1)", items.len());
+            tracing::info!("Parsed {} external rating entries", items.len());
             deliver_items(&items, db, api_url, admin_token).await?;
         }
 
@@ -527,6 +739,13 @@ async fn main() -> Result<()> {
             concurrency,
             max_maps,
             only_outdated,
+            maniascope_public,
+            empirical_json,
+            no_ensemble,
+            calibrate_scores,
+            osu_client_id,
+            osu_client_secret,
+            cache_dir,
         } => {
             if db.is_none() && api_url.is_none() {
                 bail!("provide at least one of --db or --api-url");
@@ -535,8 +754,16 @@ async fn main() -> Result<()> {
                 std::fs::create_dir_all(dir)?;
             }
 
+            let (seeder, empirical_store) = init_seeder(
+                &maniascope_public,
+                empirical_json.as_ref(),
+                no_ensemble,
+                &cache_dir,
+            )
+            .await;
+
             let http = reqwest::Client::builder()
-                .user_agent("osuPvM-Indexer/0.1")
+                .user_agent("osuPvM-Indexer/0.2")
                 .timeout(std::time::Duration::from_secs(30))
                 .build()?;
 
@@ -570,7 +797,10 @@ async fn main() -> Result<()> {
             let mut work: Vec<(i64, Vec<MapRow>)> = by_beatmap
                 .into_iter()
                 .filter(|(_, rows)| {
-                    !only_outdated || rows.iter().any(|r| r.seed_source != "rosu-pp")
+                    !only_outdated
+                        || rows
+                            .iter()
+                            .any(|r| !r.seed_source.starts_with(CURRENT_SEED_PREFIX))
                 })
                 .collect();
             if max_maps > 0 && work.len() > max_maps {
@@ -578,16 +808,57 @@ async fn main() -> Result<()> {
             }
             let total = work.len();
             tracing::info!(
-                "Recalculating exact osu!lazer star ratings via rosu-pp for {total} beatmaps (concurrency={concurrency}, only_outdated={only_outdated})..."
+                "Recalculating ratings via {} for {total} beatmaps (concurrency={concurrency}, only_outdated={only_outdated})...",
+                CURRENT_SEED_PREFIX
             );
             if total == 0 {
                 return Ok(());
             }
 
+            let osu_token: Option<Arc<String>> = if calibrate_scores {
+                match (osu_client_id.as_deref(), osu_client_secret.as_deref()) {
+                    (Some(cid), Some(csec)) if !cid.is_empty() && !csec.is_empty() => {
+                        match fetch_osu_app_token(&http, cid, csec).await {
+                            Ok(t) => Some(Arc::new(t)),
+                            Err(e) => {
+                                tracing::warn!("Could not obtain osu! token for score calibration: {e}");
+                                None
+                            }
+                        }
+                    }
+                    _ => {
+                        tracing::warn!("--calibrate-scores set without OSU_CLIENT_ID / OSU_CLIENT_SECRET; skipping live score calibration");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let playcounts: Arc<HashMap<i64, (i64, i64)>> = if let Some(ref tok) = osu_token {
+                let unseen_ids: Vec<i64> = work
+                    .iter()
+                    .map(|(bid, _)| *bid)
+                    .filter(|bid| {
+                        !empirical_store.as_ref().is_some_and(|e| {
+                            e.mb.contains_key(bid)
+                                || e.mbr.contains_key(bid)
+                                || e.direct_elo.contains_key(bid)
+                        })
+                    })
+                    .collect();
+                tracing::info!("Fetching playcounts for {} beatmaps missing from ManiaScope bundle...", unseen_ids.len());
+                Arc::new(fetch_batch_playcounts(&http, tok, &unseen_ids).await)
+            } else {
+                Arc::new(HashMap::new())
+            };
+
             let sem = Arc::new(Semaphore::new(concurrency.clamp(1, 16)));
             let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<MapImportItem>, u16)>(128);
             let http_spawn = http.clone();
             let charts_spawn = charts_dir.map(Arc::new);
+            let seeder_spawn = seeder.clone();
+            let emp_spawn = empirical_store.clone();
             tokio::spawn(async move {
                 for (bid, rows) in work.drain(..) {
                     let Ok(permit) = sem.clone().acquire_owned().await else {
@@ -595,6 +866,10 @@ async fn main() -> Result<()> {
                     };
                     let http_c = http_spawn.clone();
                     let charts_c = charts_spawn.clone();
+                    let seeder_c = seeder_spawn.clone();
+                    let emp_c = emp_spawn.clone();
+                    let tok_c = osu_token.clone();
+                    let pc_c = playcounts.clone();
                     let tx_c = tx.clone();
                     tokio::spawn(async move {
                         let cache_path = charts_c.as_ref().map(|d| d.join(format!("{bid}.osu")));
@@ -645,36 +920,53 @@ async fn main() -> Result<()> {
 
                         let mut out = Vec::new();
                         if let Some(text) = osu_text {
+                            let in_msp = emp_c.as_ref().is_some_and(|e| {
+                                e.mb.contains_key(&bid)
+                                    || e.mbr.contains_key(&bid)
+                                    || e.direct_elo.contains_key(&bid)
+                            });
+                            let live_hint = if !in_msp {
+                                if let Some(ref tok) = tok_c {
+                                    let (pc, passc) = pc_c.get(&bid).copied().unwrap_or((0, 0));
+                                    fetch_beatmap_scores_hint(&http_c, tok, bid, pc, passc).await
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+
                             let rates: Vec<f64> = rows.iter().map(|r| r.rate).collect();
-                            if let Ok(computed) = calculate_lazer_stars_batch(&text, &rates) {
-                                let star_map: HashMap<i32, f64> = computed
-                                    .into_iter()
-                                    .map(|(r, s)| ((r * 100.0).round() as i32, s))
-                                    .collect();
-                                for r in rows {
-                                    let rk = (r.rate * 100.0).round() as i32;
-                                    if let Some(&stars) = star_map.get(&rk) {
-                                        let initial_rating = star_to_rating(stars).round();
-                                        out.push(MapImportItem {
-                                            beatmap_id: r.beatmap_id,
-                                            beatmapset_id: r.beatmapset_id,
-                                            rate: r.rate,
-                                            keys: r.keys,
-                                            artist: r.artist,
-                                            title: r.title,
-                                            version: r.version,
-                                            creator: r.creator,
-                                            od: r.od,
-                                            bpm: r.bpm,
-                                            length_sec: r.length_sec,
-                                            ln_ratio: r.ln_ratio,
-                                            stars,
-                                            initial_rating,
-                                            dominant_skill: r.dominant_skill,
-                                            skills: r.skills,
-                                            seed_source: "rosu-pp".into(),
-                                        });
+                            let existing_1x_sr = rows
+                                .iter()
+                                .find(|r| (r.rate - 1.0).abs() < 0.005)
+                                .map(|r| r.stars);
+                            let sample_meta = rows.first();
+                            if let Ok(seeded) = seeder_c.seed_beatmap_rates(
+                                bid,
+                                &text,
+                                &rates,
+                                existing_1x_sr,
+                                live_hint.as_ref(),
+                            ) {
+                                for sr in seeded {
+                                    let bsid = sample_meta.map_or(bid, |m| m.beatmapset_id);
+                                    let mut item = sr.into_import_item(bid, bsid);
+                                    if let Some(meta) = sample_meta {
+                                        if item.artist.is_empty() {
+                                            item.artist = meta.artist.clone();
+                                        }
+                                        if item.title.is_empty() {
+                                            item.title = meta.title.clone();
+                                        }
+                                        if item.version.is_empty() {
+                                            item.version = meta.version.clone();
+                                        }
+                                        if item.creator.is_empty() {
+                                            item.creator = meta.creator.clone();
+                                        }
                                     }
+                                    out.push(item);
                                 }
                             }
                         }

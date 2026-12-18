@@ -1,18 +1,45 @@
 use anyhow::{bail, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use osupvm_core::db::{Db, HistoryPoint, MapRow, MatchRow, UserLadderRow, UserRow};
 use osupvm_core::replay::ReplayAnalysis;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::io::{Read, Write};
 use tokio::sync::Mutex;
 
-/// 64 deterministic shards (`beatmap_id % 64`) pack up to ~10,000+ beatmaps (~60,000 rate entries)
-/// into at most 64 Firestore reads per Cloud Run cold start (well under the 1 MiB/doc and 50k reads/day limits).
+/// 64 deterministic shards (`beatmap_id % 64`) pack up to ~100,000+ beatmaps when gzip-compressed
+/// into at most 64 Firestore reads per Cloud Run cold start (well under the 1 MiB/doc and 50k read-units/day limits).
 pub const NUM_MAP_SHARDS: usize = 64;
+const GZIP_SHARD_PREFIX: &str = "gz:";
 
 pub fn map_shard_of(beatmap_id: i64) -> usize {
     (beatmap_id.unsigned_abs() % (NUM_MAP_SHARDS as u64)) as usize
+}
+
+pub fn encode_shard_payload(rows: &[MapRow]) -> Result<String> {
+    let json_bytes = serde_json::to_vec(rows)?;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&json_bytes)?;
+    let gz = encoder.finish()?;
+    Ok(format!("{GZIP_SHARD_PREFIX}{}", BASE64.encode(gz)))
+}
+
+pub fn decode_shard_payload(raw: &str) -> Result<Vec<MapRow>> {
+    if let Some(b64) = raw.strip_prefix(GZIP_SHARD_PREFIX) {
+        let gz = BASE64.decode(b64)?;
+        let mut decoder = GzDecoder::new(gz.as_slice());
+        let mut json_bytes = Vec::new();
+        decoder.read_to_end(&mut json_bytes)?;
+        Ok(serde_json::from_slice(&json_bytes)?)
+    } else {
+        Ok(serde_json::from_str(raw)?)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,7 +207,7 @@ impl FirestoreStore {
         let shard_payloads = self.list_collection_payloads("map_shards").await?;
         let mut map_rows = Vec::new();
         for (_, p) in &shard_payloads {
-            if let Ok(rows) = serde_json::from_str::<Vec<MapRow>>(p) {
+            if let Ok(rows) = decode_shard_payload(p) {
                 for r in rows {
                     if !dev_mode && r.seed_source == "demo-seed" {
                         continue;
@@ -271,7 +298,7 @@ impl FirestoreStore {
             let _ = self.delete_document("map_shards", &doc_id).await;
             return Ok(());
         }
-        let payload = serde_json::to_string(rows)?;
+        let payload = encode_shard_payload(rows)?;
         let mut beatmap_ids = BTreeSet::new();
         for r in rows {
             beatmap_ids.insert(r.beatmap_id);
@@ -329,5 +356,47 @@ impl FirestoreStore {
             }),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gzip_shard_roundtrip_and_legacy_fallback() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.seed_demo_catalog().unwrap();
+        let base_rows = db.export_all_maps().unwrap();
+        let mut rows = Vec::with_capacity(220);
+        while rows.len() < 220 {
+            for r in &base_rows {
+                let mut cloned = r.clone();
+                cloned.beatmap_id += rows.len() as i64 * 100;
+                rows.push(cloned);
+                if rows.len() >= 220 {
+                    break;
+                }
+            }
+        }
+
+        let raw_json = serde_json::to_string(&rows).unwrap();
+        let encoded = encode_shard_payload(&rows).unwrap();
+        assert!(encoded.starts_with(GZIP_SHARD_PREFIX));
+        assert!(
+            encoded.len() * 4 <= raw_json.len(),
+            "expected >=4x compression, got {} vs {} bytes",
+            encoded.len(),
+            raw_json.len()
+        );
+
+        let decoded_gz = decode_shard_payload(&encoded).unwrap();
+        assert_eq!(decoded_gz.len(), rows.len());
+        assert_eq!(decoded_gz[0].beatmap_id, rows[0].beatmap_id);
+        assert_eq!(decoded_gz[219].title, rows[219].title);
+
+        let decoded_legacy = decode_shard_payload(&raw_json).unwrap();
+        assert_eq!(decoded_legacy.len(), rows.len());
+        assert_eq!(decoded_legacy[10].rating, rows[10].rating);
     }
 }

@@ -54,6 +54,8 @@ pub struct MapRow {
     pub skills: SkillVector,
     pub seed_source: String,
     pub rating: f64,
+    #[serde(default)]
+    pub seed_rating: f64,
     pub rd: f64,
     pub sigma: f64,
     pub wins: i64,
@@ -117,6 +119,10 @@ pub struct MapImportItem {
     pub ln_ratio: f64,
     pub stars: f64,
     pub initial_rating: f64,
+    #[serde(default)]
+    pub initial_rd: Option<f64>,
+    #[serde(default)]
+    pub seed_rating: Option<f64>,
     pub dominant_skill: String,
     pub skills: SkillVector,
     pub seed_source: String,
@@ -207,6 +213,7 @@ impl Db {
                 skills_json TEXT NOT NULL DEFAULT '{}',
                 seed_source TEXT NOT NULL DEFAULT 'builtin',
                 rating REAL NOT NULL DEFAULT 1500.0,
+                seed_rating REAL NOT NULL DEFAULT 0.0,
                 rd REAL NOT NULL DEFAULT 150.0,
                 sigma REAL NOT NULL DEFAULT 0.06,
                 wins INTEGER NOT NULL DEFAULT 0,
@@ -268,6 +275,25 @@ impl Db {
             );
             ",
         )?;
+
+        // Idempotent migration for existing SQLite databases created before `seed_rating`
+        let mut has_seed_rating = false;
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(maps)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for c in cols.flatten() {
+                if c == "seed_rating" {
+                    has_seed_rating = true;
+                    break;
+                }
+            }
+        }
+        if !has_seed_rating {
+            self.conn.execute_batch(
+                "ALTER TABLE maps ADD COLUMN seed_rating REAL NOT NULL DEFAULT 0.0;
+                 UPDATE maps SET seed_rating = rating WHERE seed_rating <= 0.0;",
+            )?;
+        }
         Ok(())
     }
 
@@ -279,6 +305,30 @@ impl Db {
         country_code: &str,
         initial_4k_rating: f64,
         initial_7k_rating: f64,
+    ) -> Result<UserRow> {
+        self.upsert_user_with_rd(
+            user_id,
+            username,
+            avatar_url,
+            country_code,
+            initial_4k_rating,
+            DEFAULT_RD,
+            initial_7k_rating,
+            DEFAULT_RD,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_user_with_rd(
+        &self,
+        user_id: i64,
+        username: &str,
+        avatar_url: &str,
+        country_code: &str,
+        initial_4k_rating: f64,
+        initial_4k_rd: f64,
+        initial_7k_rating: f64,
+        initial_7k_rd: f64,
     ) -> Result<UserRow> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
@@ -292,12 +342,23 @@ impl Db {
         )?;
 
         let zero_skills = serde_json::to_string(&SkillVector::default())?;
-        for (keys, rating) in [(4u8, initial_4k_rating), (7u8, initial_7k_rating)] {
+        for (keys, rating, rd) in [
+            (4u8, initial_4k_rating, initial_4k_rd),
+            (7u8, initial_7k_rating, initial_7k_rd),
+        ] {
             self.conn.execute(
                 "INSERT OR IGNORE INTO user_ladders
                  (user_id, keys, rating, rd, sigma, wins, matches_played, skills_json, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7)",
-                params![user_id, keys, rating, DEFAULT_RD, DEFAULT_SIGMA, zero_skills, now],
+                params![
+                    user_id,
+                    keys,
+                    rating,
+                    rd.clamp(75.0, 250.0),
+                    DEFAULT_SIGMA,
+                    zero_skills,
+                    now
+                ],
             )?;
         }
 
@@ -419,8 +480,8 @@ impl Db {
                 "INSERT INTO maps (
                     beatmap_id, rate, beatmapset_id, keys, artist, title, version, creator,
                     od, bpm, length_sec, ln_ratio, stars, dominant_skill, skills_json,
-                    seed_source, rating, rd, sigma
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                    seed_source, rating, seed_rating, rd, sigma
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                  ON CONFLICT(beatmap_id, rate) DO UPDATE SET
                     od = excluded.od,
                     bpm = excluded.bpm,
@@ -430,11 +491,18 @@ impl Db {
                     dominant_skill = excluded.dominant_skill,
                     skills_json = excluded.skills_json,
                     seed_source = excluded.seed_source,
-                    rating = CASE WHEN maps.matches_played = 0 THEN excluded.rating ELSE maps.rating END",
+                    seed_rating = excluded.seed_rating,
+                    rating = CASE WHEN maps.matches_played = 0 THEN excluded.rating ELSE maps.rating END,
+                    rd = CASE WHEN maps.matches_played = 0 THEN excluded.rd ELSE maps.rd END",
             )?;
             for m in items {
-                let skills_json = serde_json::to_string(&m.skills)?;
+                let skills_json = serde_json::to_string(&m.skills.rounded_4dp())?;
                 let rate_r = (m.rate * 100.0).round() / 100.0;
+                let rd = m.initial_rd.unwrap_or(DEFAULT_RD).clamp(75.0, 250.0);
+                let seed_r = m
+                    .seed_rating
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(m.initial_rating);
                 stmt.execute(params![
                     m.beatmap_id,
                     rate_r,
@@ -453,7 +521,8 @@ impl Db {
                     skills_json,
                     m.seed_source,
                     m.initial_rating,
-                    DEFAULT_RD,
+                    seed_r,
+                    rd,
                     DEFAULT_SIGMA
                 ])?;
                 count += 1;
@@ -467,7 +536,7 @@ impl Db {
         let mut stmt = self.conn.prepare(
             "SELECT beatmap_id, beatmapset_id, rate, keys, artist, title, version, creator,
                     od, bpm, length_sec, ln_ratio, stars, dominant_skill, skills_json,
-                    seed_source, rating, rd, sigma, wins, matches_played
+                    seed_source, rating, rd, sigma, wins, matches_played, seed_rating
              FROM maps ORDER BY beatmap_id ASC, rate ASC",
         )?;
         let rows = stmt
@@ -482,7 +551,7 @@ impl Db {
             .query_row(
                 "SELECT beatmap_id, beatmapset_id, rate, keys, artist, title, version, creator,
                         od, bpm, length_sec, ln_ratio, stars, dominant_skill, skills_json,
-                        seed_source, rating, rd, sigma, wins, matches_played
+                        seed_source, rating, rd, sigma, wins, matches_played, seed_rating
                  FROM maps WHERE beatmap_id = ?1 AND ABS(rate - ?2) < 0.005",
                 params![beatmap_id, rate_r],
                 row_to_map,
@@ -495,7 +564,7 @@ impl Db {
         let mut stmt = self.conn.prepare(
             "SELECT beatmap_id, beatmapset_id, rate, keys, artist, title, version, creator,
                     od, bpm, length_sec, ln_ratio, stars, dominant_skill, skills_json,
-                    seed_source, rating, rd, sigma, wins, matches_played
+                    seed_source, rating, rd, sigma, wins, matches_played, seed_rating
              FROM maps WHERE beatmap_id = ?1 ORDER BY rate ASC",
         )?;
         let rows = stmt
@@ -545,7 +614,7 @@ impl Db {
         let mut sql = String::from(
             "SELECT beatmap_id, beatmapset_id, rate, keys, artist, title, version, creator,
                     od, bpm, length_sec, ln_ratio, stars, dominant_skill, skills_json,
-                    seed_source, rating, rd, sigma, wins, matches_played
+                    seed_source, rating, rd, sigma, wins, matches_played, seed_rating
              FROM maps
              WHERE keys = ?1 AND rating >= ?2 AND rating <= ?3",
         );
@@ -696,7 +765,7 @@ impl Db {
                     EXISTS(SELECT 1 FROM replay_analyses ra WHERE ra.match_id = m.match_id),
                     mp.beatmap_id, mp.beatmapset_id, mp.rate, mp.keys, mp.artist, mp.title, mp.version, mp.creator,
                     mp.od, mp.bpm, mp.length_sec, mp.ln_ratio, mp.stars, mp.dominant_skill, mp.skills_json,
-                    mp.seed_source, mp.rating, mp.rd, mp.sigma, mp.wins, mp.matches_played
+                    mp.seed_source, mp.rating, mp.rd, mp.sigma, mp.wins, mp.matches_played, mp.seed_rating
              FROM matches m
              JOIN maps mp ON mp.beatmap_id = m.beatmap_id AND ABS(mp.rate - m.rate) < 0.005
              WHERE m.user_id = ?1
@@ -833,7 +902,7 @@ impl Db {
         let mut sql = String::from(
             "SELECT beatmap_id, beatmapset_id, rate, keys, artist, title, version, creator,
                     od, bpm, length_sec, ln_ratio, stars, dominant_skill, skills_json,
-                    seed_source, rating, rd, sigma, wins, matches_played
+                    seed_source, rating, rd, sigma, wins, matches_played, seed_rating
              FROM maps WHERE keys = ?1",
         );
         if let Some(sk) = skill {
@@ -934,7 +1003,7 @@ impl Db {
         let mut stmt = self.conn.prepare(
             "SELECT beatmap_id, beatmapset_id, rate, keys, artist, title, version, creator,
                     od, bpm, length_sec, ln_ratio, stars, dominant_skill, skills_json,
-                    seed_source, rating, rd, sigma, wins, matches_played
+                    seed_source, rating, rd, sigma, wins, matches_played, seed_rating
              FROM maps
              WHERE (ABS(beatmap_id) % ?1) = ?2
              ORDER BY beatmap_id ASC, rate ASC",
@@ -945,6 +1014,37 @@ impl Db {
         Ok(rows)
     }
 
+    pub fn get_maps_by_beatmap_ids(&self, beatmap_ids: &[i64]) -> Result<Vec<MapRow>> {
+        if beatmap_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ids: Vec<i64> = beatmap_ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut out = Vec::new();
+        for chunk in ids.chunks(250) {
+            let id_list = chunk
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT beatmap_id, beatmapset_id, rate, keys, artist, title, version, creator,
+                        od, bpm, length_sec, ln_ratio, stars, dominant_skill, skills_json,
+                        seed_source, rating, rd, sigma, wins, matches_played, seed_rating
+                 FROM maps
+                 WHERE beatmap_id IN ({id_list})
+                 ORDER BY beatmap_id ASC, rate ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map([], row_to_map)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out.extend(rows);
+        }
+        Ok(out)
+    }
+
     pub fn restore_map_rows(&mut self, rows: &[MapRow]) -> Result<usize> {
         let tx = self.conn.transaction()?;
         let mut count = 0usize;
@@ -953,12 +1053,17 @@ impl Db {
                 "INSERT OR REPLACE INTO maps (
                     beatmap_id, rate, beatmapset_id, keys, artist, title, version, creator,
                     od, bpm, length_sec, ln_ratio, stars, dominant_skill, skills_json,
-                    seed_source, rating, rd, sigma, wins, matches_played
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                    seed_source, rating, seed_rating, rd, sigma, wins, matches_played
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             )?;
             for m in rows {
-                let skills_json = serde_json::to_string(&m.skills)?;
+                let skills_json = serde_json::to_string(&m.skills.rounded_4dp())?;
                 let rate_r = (m.rate * 100.0).round() / 100.0;
+                let seed_r = if m.seed_rating > 0.0 {
+                    m.seed_rating
+                } else {
+                    m.rating
+                };
                 stmt.execute(params![
                     m.beatmap_id,
                     rate_r,
@@ -977,6 +1082,7 @@ impl Db {
                     skills_json,
                     m.seed_source,
                     m.rating,
+                    seed_r,
                     m.rd,
                     m.sigma,
                     m.wins,
@@ -1127,6 +1233,8 @@ impl Db {
                     ln_ratio: ln_r,
                     stars: scaled_sr,
                     initial_rating: init_rating,
+                    initial_rd: None,
+                    seed_rating: None,
                     dominant_skill: dom.into(),
                     skills: sk,
                     seed_source: "demo-seed".into(),
@@ -1144,6 +1252,8 @@ fn row_to_map(r: &rusqlite::Row<'_>) -> rusqlite::Result<MapRow> {
 fn row_to_map_offset(r: &rusqlite::Row<'_>, off: usize) -> rusqlite::Result<MapRow> {
     let rating: f64 = r.get(off + 16)?;
     let mp: i64 = r.get(off + 20)?;
+    let raw_seed: f64 = r.get(off + 21)?;
+    let seed_rating = if raw_seed > 0.0 { raw_seed } else { rating };
     let skills_str: String = r.get(off + 14)?;
     let skills: SkillVector = serde_json::from_str(&skills_str).unwrap_or_default();
     Ok(MapRow {
@@ -1164,6 +1274,7 @@ fn row_to_map_offset(r: &rusqlite::Row<'_>, off: usize) -> rusqlite::Result<MapR
         skills,
         seed_source: r.get(off + 15)?,
         rating,
+        seed_rating,
         rd: r.get(off + 17)?,
         sigma: r.get(off + 18)?,
         wins: r.get(off + 19)?,
@@ -1209,5 +1320,103 @@ mod tests {
         assert_eq!(ladder.rating, 1500.0);
         let cands = db.find_candidate_maps(4, 1200.0, 1800.0, None, &[], false).unwrap();
         assert!(!cands.is_empty());
+    }
+
+    #[test]
+    fn upsert_preserves_played_rating_and_updates_seed_rating_and_rd() {
+        let mut db = Db::open_in_memory().unwrap();
+        let item = MapImportItem {
+            beatmap_id: 4242,
+            beatmapset_id: 100,
+            rate: 1.0,
+            keys: 4,
+            artist: "Art".into(),
+            title: "Song".into(),
+            version: "Hard".into(),
+            creator: "Mapper".into(),
+            od: 8.5,
+            bpm: 180.0,
+            length_sec: 120.0,
+            ln_ratio: 0.05,
+            stars: 4.5,
+            initial_rating: 1400.0,
+            initial_rd: Some(112.0),
+            seed_rating: Some(1400.0),
+            dominant_skill: "Stream".into(),
+            skills: SkillVector {
+                stream: 0.7123456,
+                ..SkillVector::default()
+            },
+            seed_source: "ms-calc-v2+xdc1".into(),
+        };
+        db.upsert_maps(std::slice::from_ref(&item)).unwrap();
+        let row = db.get_map(4242, 1.0).unwrap().unwrap();
+        assert_eq!(row.rd, 112.0);
+        assert_eq!(row.seed_rating, 1400.0);
+
+        // Unplayed map gets new initial_rating + rd + seed_rating
+        let mut unplayed_recalc = item.clone();
+        unplayed_recalc.initial_rating = 1520.0;
+        unplayed_recalc.initial_rd = Some(195.0);
+        unplayed_recalc.seed_rating = Some(1520.0);
+        db.upsert_maps(std::slice::from_ref(&unplayed_recalc)).unwrap();
+        let row2 = db.get_map(4242, 1.0).unwrap().unwrap();
+        assert_eq!(row2.rating, 1520.0);
+        assert_eq!(row2.rd, 195.0);
+        assert_eq!(row2.seed_rating, 1520.0);
+
+        // Played map preserves live rating & rd, while still updating seed_rating
+        db.update_map_rating(
+            4242,
+            1.0,
+            GlickoRating {
+                rating: 1610.0,
+                rd: 95.0,
+                sigma: 0.06,
+            },
+            Some(true),
+        )
+        .unwrap();
+        let mut played_recalc = item;
+        played_recalc.initial_rating = 1560.0;
+        played_recalc.initial_rd = Some(130.0);
+        played_recalc.seed_rating = Some(1560.0);
+        db.upsert_maps(&[played_recalc]).unwrap();
+        let row3 = db.get_map(4242, 1.0).unwrap().unwrap();
+        assert_eq!(row3.rating, 1610.0);
+        assert_eq!(row3.rd, 95.0);
+        assert_eq!(row3.seed_rating, 1560.0);
+
+        let batch = db.get_maps_by_beatmap_ids(&[4242, 999999]).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].beatmap_id, 4242);
+
+        // Legacy JSON missing `seed_rating` deserializes cleanly
+        let legacy_json = serde_json::json!({
+            "beatmap_id": 1,
+            "beatmapset_id": 2,
+            "rate": 1.0,
+            "keys": 4,
+            "artist": "A",
+            "title": "T",
+            "version": "V",
+            "creator": "C",
+            "od": 8.0,
+            "bpm": 160.0,
+            "length_sec": 120.0,
+            "ln_ratio": 0.0,
+            "stars": 4.0,
+            "dominant_skill": "Stream",
+            "skills": {"stream": 1.0, "chordstream": 0.0, "jack": 0.0, "tech": 0.0, "ln": 0.0, "stamina": 0.0},
+            "seed_source": "rosu-pp",
+            "rating": 1350.0,
+            "rd": 150.0,
+            "sigma": 0.06,
+            "wins": 0,
+            "matches_played": 0,
+            "letter_rank": "Z"
+        });
+        let legacy_row: MapRow = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_row.seed_rating, 0.0);
     }
 }

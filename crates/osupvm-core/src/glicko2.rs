@@ -103,6 +103,18 @@ impl SkillVector {
         let b = other.as_array();
         a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
     }
+
+    pub fn rounded_4dp(&self) -> Self {
+        let r = |v: f64| (v * 10_000.0).round() / 10_000.0;
+        Self {
+            stream: r(self.stream),
+            chordstream: r(self.chordstream),
+            jack: r(self.jack),
+            tech: r(self.tech),
+            ln: r(self.ln),
+            stamina: r(self.stamina),
+        }
+    }
 }
 
 fn to_mu(rating: f64) -> f64 {
@@ -262,15 +274,187 @@ pub fn update_skill_profile(
 /// Enforce monotonic ratings across sorted rates of the same beatmap using isotonic-like smoothing
 /// (prevents e.g. 1.1x from ending up rated lower than 1.0x).
 pub fn enforce_rate_monotonicity(rate_ratings: &mut [(f64, f64)]) {
-    rate_ratings.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for i in 1..rate_ratings.len() {
-        let min_gap = (rate_ratings[i].0 - rate_ratings[i - 1].0) * 80.0;
-        if rate_ratings[i].1 < rate_ratings[i - 1].1 + min_gap {
-            let mid = 0.5 * (rate_ratings[i - 1].1 + rate_ratings[i].1);
-            rate_ratings[i - 1].1 = (mid - 0.5 * min_gap).max(RATING_FLOOR);
-            rate_ratings[i].1 = (mid + 0.5 * min_gap).max(RATING_FLOOR);
+    let mut entries: Vec<(f64, f64, f64)> = rate_ratings.iter().map(|&(r, v)| (r, v, 0.0)).collect();
+    enforce_rate_monotonicity_with_seed(&mut entries);
+    for (dst, src) in rate_ratings.iter_mut().zip(entries) {
+        *dst = (src.0, src.1);
+    }
+}
+
+/// Enforce monotonic ratings across sorted `(rate, rating, seed_rating)` entries of the same beatmap,
+/// preserving the seeded rate-elasticity slope where available.
+pub fn enforce_rate_monotonicity_with_seed(entries: &mut [(f64, f64, f64)]) {
+    entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if entries.len() < 2 {
+        return;
+    }
+
+    let gap_for = |a: &(f64, f64, f64), b: &(f64, f64, f64)| -> f64 {
+        let dr = (b.0 - a.0).max(0.0);
+        if a.2 > 0.0 && b.2 > a.2 {
+            ((b.2 - a.2) * 0.60).clamp(dr * 50.0, dr * 240.0)
+        } else {
+            dr * 80.0
+        }
+    };
+
+    for _ in 0..3 {
+        for i in 1..entries.len() {
+            let min_gap = gap_for(&entries[i - 1], &entries[i]);
+            if entries[i].1 < entries[i - 1].1 + min_gap {
+                let mid = 0.5 * (entries[i - 1].1 + entries[i].1);
+                entries[i - 1].1 = (mid - 0.5 * min_gap).max(RATING_FLOOR);
+                entries[i].1 = (mid + 0.5 * min_gap).max(entries[i - 1].1 + min_gap);
+            }
+        }
+        for i in (1..entries.len()).rev() {
+            let min_gap = gap_for(&entries[i - 1], &entries[i]);
+            if entries[i].1 < entries[i - 1].1 + min_gap {
+                let mid = 0.5 * (entries[i - 1].1 + entries[i].1);
+                entries[i - 1].1 = (mid - 0.5 * min_gap).max(RATING_FLOOR);
+                entries[i].1 = (mid + 0.5 * min_gap).max(entries[i - 1].1 + min_gap);
+            }
         }
     }
+
+    for i in 1..entries.len() {
+        let min_gap = gap_for(&entries[i - 1], &entries[i]);
+        entries[i].1 = entries[i].1.max(entries[i - 1].1 + min_gap);
+    }
+}
+
+fn piecewise_linear_extrap(x: f64, knots: &[(f64, f64)]) -> f64 {
+    debug_assert!(knots.len() >= 2);
+    let last = knots.len() - 1;
+    let idx = if x <= knots[0].0 {
+        0
+    } else if x >= knots[last].0 {
+        last - 1
+    } else {
+        let pos = knots.partition_point(|&(kx, _)| kx <= x);
+        pos.saturating_sub(1).min(last - 1)
+    };
+    let (x0, y0) = knots[idx];
+    let (x1, y1) = knots[idx + 1];
+    if (x1 - x0).abs() <= 1e-12 {
+        return y0;
+    }
+    y0 + (y1 - y0) * ((x - x0) / (x1 - x0))
+}
+
+const MS_4K_KNOTS: [(f64, f64); 20] = [
+    (-0.35, 520.0),
+    (0.3463, 620.0),
+    (0.8484, 720.0),
+    (1.2629, 820.0),
+    (1.3596, 860.0),
+    (1.6362, 980.0),
+    (1.8316, 1080.0),
+    (2.0627, 1220.0),
+    (2.1963, 1300.0),
+    (2.3237, 1420.0),
+    (2.4490, 1540.0),
+    (2.5183, 1620.0),
+    (2.6527, 1740.0),
+    (2.8623, 1900.0),
+    (3.1056, 2080.0),
+    (3.1751, 2160.0),
+    (3.4047, 2340.0),
+    (3.4342, 2400.0),
+    (3.5828, 2540.0),
+    (3.6665, 2640.0),
+];
+
+const MS_7K_KNOTS: [(f64, f64); 18] = [
+    (0.28, 540.0),
+    (0.90, 720.0),
+    (1.30, 880.0),
+    (1.5391, 980.0),
+    (1.7274, 1070.0),
+    (1.8531, 1150.0),
+    (1.9642, 1230.0),
+    (2.0281, 1300.0),
+    (2.0946, 1380.0),
+    (2.2269, 1470.0),
+    (2.2658, 1540.0),
+    (2.3792, 1640.0),
+    (2.4464, 1720.0),
+    (2.5295, 1820.0),
+    (2.6209, 1960.0),
+    (2.7932, 2140.0),
+    (2.9181, 2300.0),
+    (3.0528, 2460.0),
+];
+
+const XDC1_4K_KNOTS: [(f64, f64); 15] = [
+    (20.00, 1100.0), // ~5th-6th Dan
+    (31.20, 1240.0), // ~7th-8th Dan
+    (44.00, 1340.0), // ~9th Dan
+    (54.89, 1420.0), // 10th Dan
+    (56.25, 1480.0), // 10.5 (Alpha Low)
+    (57.60, 1540.0), // Alpha (11)
+    (60.39, 1620.0), // Beta (12)
+    (64.05, 1740.0), // Gamma (13)
+    (70.61, 1900.0), // Delta (14)
+    (78.28, 2080.0), // Epsilon (15)
+    (84.40, 2160.0), // Zeta (16)
+    (89.80, 2340.0), // Eta (17)
+    (96.37, 2400.0), // Theta (18)
+    (102.95, 2540.0), // Iota (19)
+    (109.53, 2640.0), // Kappa (20)
+];
+
+const PROJ7K_7K_KNOTS: [(f64, f64); 15] = [
+    (0.0, 980.0),
+    (1.0, 1070.0),
+    (2.0, 1150.0),
+    (3.0, 1230.0),
+    (4.0, 1300.0),
+    (5.0, 1380.0),
+    (6.0, 1470.0),
+    (7.0, 1540.0),
+    (8.0, 1640.0),
+    (9.0, 1720.0),
+    (10.0, 1820.0),
+    (11.0, 1960.0),
+    (12.0, 2140.0),
+    (13.0, 2300.0),
+    (14.0, 2460.0),
+];
+
+/// Map ManiaScope `ms-calc` overall rating to keymode-calibrated PvM Glicko rating.
+pub fn ms_overall_to_rating(keys: u8, overall: f64) -> f64 {
+    if !overall.is_finite() || overall <= 0.0 {
+        return RATING_FLOOR;
+    }
+    let ln_s = overall.ln();
+    let knots: &[(f64, f64)] = if keys == 7 { &MS_7K_KNOTS } else { &MS_4K_KNOTS };
+    piecewise_linear_extrap(ln_s, knots).clamp(RATING_FLOOR, 2850.0)
+}
+
+/// Accuracy-window Elo offset for estimators that evaluate at a fixed reference OD.
+pub fn od_elo_offset(od: f64, ref_od: f64) -> f64 {
+    let w_ref = (64.0 - 3.0 * ref_od.clamp(4.0, 10.0)).max(16.0);
+    let w_cur = (64.0 - 3.0 * od.clamp(4.0, 10.0)).max(16.0);
+    ((w_ref / w_cur).ln() * 140.0).clamp(-90.0, 90.0)
+}
+
+/// Convert XDC1 4K display points (`30*ln(1 + raw/290)`) + chart OD into PvM Elo.
+pub fn xdc1_points_to_rating_4k(points: f64, od: f64) -> f64 {
+    if !points.is_finite() {
+        return RATING_FLOOR;
+    }
+    let base = piecewise_linear_extrap(points.clamp(0.0, 140.0), &XDC1_4K_KNOTS);
+    (base + od_elo_offset(od, 9.0)).clamp(RATING_FLOOR, 2850.0)
+}
+
+/// Convert Proj7k continuous 7K Jinjin Dan level + chart OD into PvM Elo.
+pub fn proj7k_level_to_rating_7k(level: f64, od: f64) -> f64 {
+    if !level.is_finite() {
+        return RATING_FLOOR;
+    }
+    let base = piecewise_linear_extrap(level.clamp(-2.0, 18.0), &PROJ7K_7K_KNOTS);
+    (base + od_elo_offset(od, 8.0)).clamp(RATING_FLOOR, 2850.0)
 }
 
 /// Convert a chart star rating (ManiaScope / osu! SR scale) to initial PvM Glicko rating.
@@ -280,13 +464,65 @@ pub fn star_to_rating(stars: f64) -> f64 {
     (520.0 + 175.0 * s.powf(1.12)).clamp(RATING_FLOOR, 2800.0)
 }
 
+/// Convert keymode-specific osu!mania profile pp into a calibrated starting PvM rating.
+pub fn pp_to_initial_rating_for_keys(keys: u8, pp: f64) -> f64 {
+    if !pp.is_finite() || pp <= 0.0 {
+        return if keys == 7 { 950.0 } else { 980.0 };
+    }
+    if keys == 7 {
+        (580.0 + 14.6 * pp.sqrt()).clamp(650.0, 2450.0)
+    } else {
+        (560.0 + 13.8 * pp.sqrt()).clamp(650.0, 2450.0)
+    }
+}
+
 /// Convert an osu!mania profile pp value into a reasonable starting PvM rating for new players.
 pub fn pp_to_initial_rating(pp: f64) -> f64 {
-    if pp <= 0.0 {
-        return 1000.0;
+    pp_to_initial_rating_for_keys(4, pp)
+}
+
+/// Infer a new player's initial `(rating, rd)` from matched osu! top plays `(map_rating, accuracy_pct, weight)`
+/// blended smoothly with their profile `pp_fallback`.
+pub fn infer_player_rating_from_plays(plays: &[(f64, f64, f64)], pp_fallback: f64) -> (f64, f64) {
+    let fallback = pp_fallback.clamp(650.0, 2450.0);
+    let mut implied: Vec<(f64, f64)> = plays
+        .iter()
+        .filter(|&&(mr, acc, w)| mr.is_finite() && mr > 0.0 && acc.is_finite() && w.is_finite() && w > 0.0)
+        .map(|&(mr, acc, w)| {
+            let imp = (mr + ((acc - 95.0) * 32.0).clamp(-220.0, 180.0)).clamp(RATING_FLOOR, 2750.0);
+            (imp, w)
+        })
+        .collect();
+
+    if implied.is_empty() {
+        return (fallback.round(), 165.0);
     }
-    // 1000pp -> ~960 (A-), 3000pp -> ~1290 (S-), 6000pp -> ~1590 (S+), 10000pp -> ~1870 (SS), 16000pp -> ~2170 (U)
-    (540.0 + 13.5 * pp.sqrt()).clamp(650.0, 2350.0)
+
+    implied.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let matched_count = implied.len();
+    let keep = if matched_count >= 3 {
+        ((matched_count as f64 * 0.60).ceil() as usize)
+            .max(3)
+            .min(matched_count)
+    } else {
+        matched_count
+    };
+
+    let (mut w_sum, mut val_sum) = (0.0, 0.0);
+    for &(imp, w) in &implied[..keep] {
+        val_sum += imp * w;
+        w_sum += w;
+    }
+    let score_estimate = if w_sum > 0.0 {
+        val_sum / w_sum
+    } else {
+        fallback
+    };
+
+    let alpha = (matched_count as f64 / (matched_count as f64 + 4.0)).clamp(0.0, 0.90);
+    let rating = ((1.0 - alpha) * fallback + alpha * score_estimate).clamp(RATING_FLOOR, 2750.0);
+    let initial_rd = (165.0 - (matched_count as f64).min(20.0) * 2.25).clamp(115.0, 165.0);
+    (rating.round(), (initial_rd * 10.0).round() / 10.0)
 }
 
 /// Convert numeric Dan tier (1.0 = 1st Dan, 11.0 = Alpha, 18.0 = Theta) to PvM rating.
@@ -364,5 +600,71 @@ mod tests {
         enforce_rate_monotonicity(&mut r);
         assert!(r[0].1 < r[1].1);
         assert!(r[1].1 < r[2].1);
+    }
+
+    #[test]
+    fn seed_aware_monotonicity_preserves_seed_slope() {
+        let mut entries = vec![
+            (0.9, 1200.0, 1180.0),
+            (1.0, 1420.0, 1400.0),
+            (1.1, 1390.0, 1620.0),
+        ];
+        enforce_rate_monotonicity_with_seed(&mut entries);
+        assert!(entries[1].1 - entries[0].1 >= 20.0);
+        assert!(
+            entries[2].1 - entries[1].1 >= (1620.0 - 1400.0) * 0.10,
+            "expected preserved gap, got {:?}",
+            entries
+        );
+        assert!(entries[2].1 > entries[1].1);
+    }
+
+    #[test]
+    fn calibrated_curves_are_strictly_monotonic_and_aligned() {
+        let mut prev_4k = 0.0;
+        let mut prev_7k = 0.0;
+        for i in 1..=60 {
+            let overall = (i as f64) * 0.75;
+            let r4 = ms_overall_to_rating(4, overall);
+            let r7 = ms_overall_to_rating(7, overall);
+            assert!(r4 >= prev_4k, "4K inversion at {overall}: {r4} < {prev_4k}");
+            assert!(r7 >= prev_7k, "7K inversion at {overall}: {r7} < {prev_7k}");
+            prev_4k = r4;
+            prev_7k = r7;
+        }
+
+        // Alpha (4K Reform 11.0, ms overall = exp(2.4490), xdc1 = 57.60) at OD 9.0 should align
+        let ms_alpha = ms_overall_to_rating(4, 2.4490f64.exp());
+        let xdc1_alpha = xdc1_points_to_rating_4k(57.60, 9.0);
+        assert!((ms_alpha - xdc1_alpha).abs() < 1e-6);
+
+        // 7K 10th (ms overall = exp(2.5295)) and Proj7k level 10.0 at OD 8.0 should align
+        let ms_7k_10 = ms_overall_to_rating(7, 2.5295f64.exp());
+        let p7_7k_10 = proj7k_level_to_rating_7k(10.0, 8.0);
+        assert!((ms_7k_10 - p7_7k_10).abs() < 1e-6);
+
+        // Higher OD adds Elo
+        assert!(xdc1_points_to_rating_4k(60.39, 9.5) > xdc1_points_to_rating_4k(60.39, 7.5));
+        assert!(proj7k_level_to_rating_7k(8.0, 9.5) > proj7k_level_to_rating_7k(8.0, 7.5));
+    }
+
+    #[test]
+    fn player_top_play_inference_blends_and_tightens_rd() {
+        let pp_base = pp_to_initial_rating_for_keys(4, 4000.0);
+        let (r0, rd0) = infer_player_rating_from_plays(&[], pp_base);
+        assert_eq!(r0, pp_base.round());
+        assert_eq!(rd0, 165.0);
+
+        let plays = vec![
+            (1800.0, 97.5, 1.0),
+            (1850.0, 96.0, 0.9),
+            (1750.0, 98.0, 0.8),
+            (1700.0, 95.5, 0.7),
+            (1500.0, 99.0, 0.6),
+            (1400.0, 99.5, 0.5),
+        ];
+        let (r6, rd6) = infer_player_rating_from_plays(&plays, pp_base);
+        assert!(r6 > pp_base + 150.0, "expected inferred rating above pp fallback: {r6} vs {pp_base}");
+        assert!(rd6 < rd0 && rd6 >= 115.0);
     }
 }

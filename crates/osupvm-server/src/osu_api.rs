@@ -53,6 +53,14 @@ pub struct OsuLazerScore {
     pub legacy_score_id: Option<i64>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct OsuBestScore {
+    pub beatmap_id: i64,
+    pub accuracy: f64, // 0.0..=1.0 in osu! API v2
+    #[serde(default)]
+    pub mods: Vec<LazerMod>,
+}
+
 struct CachedToken {
     token: String,
     expires_at: DateTime<Utc>,
@@ -172,6 +180,30 @@ impl OsuApiClient {
             .await?;
         if !res.status().is_success() {
             bail!("osu! recent scores failed: HTTP {}", res.status());
+        }
+        Ok(res.json().await?)
+    }
+
+    /// Fetch a player's top mania scores (`scores/best`) for cold-start Elo seeding.
+    pub async fn get_user_best_mania_scores(
+        &self,
+        user_id: i64,
+        limit: usize,
+    ) -> Result<Vec<OsuBestScore>> {
+        let token = self.get_app_token().await?;
+        let lim = limit.clamp(1, 100);
+        let url = format!(
+            "https://osu.ppy.sh/api/v2/users/{user_id}/scores/best?mode=mania&limit={lim}"
+        );
+        let res = self
+            .http
+            .get(url)
+            .bearer_auth(&token)
+            .header("x-api-version", "20240529")
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            bail!("osu! best scores failed: HTTP {}", res.status());
         }
         Ok(res.json().await?)
     }

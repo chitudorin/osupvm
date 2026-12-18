@@ -3,8 +3,8 @@ use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use osupvm_core::db::{MapRow, MatchRow};
 use osupvm_core::glicko2::{
-    accuracy_to_outcome, enforce_rate_monotonicity, expected_win_prob, update_rating,
-    update_skill_profile, GlickoRating, MatchOutcome,
+    accuracy_to_outcome, enforce_rate_monotonicity_with_seed, expected_win_prob, update_rating,
+    update_skill_profile, GlickoRating, MatchOutcome, RATING_FLOOR,
 };
 use osupvm_core::mods::validate_lazer_mods;
 use osupvm_core::osu_parser::parse_and_analyze_osu;
@@ -101,43 +101,17 @@ pub async fn settle_match(
 
             db.update_user_ladder(m.user_id, m.keys, updated_user, is_win, updated_skills)?;
 
-            // Update played rate + propagate monotonically to lower rates (on win) or higher rates (on loss)
+            // Update played rate, one-sided siblings, damped whole-beatmap shift, and seed-aware monotonicity
             let all_rates = db.get_map_rates(m.beatmap_id)?;
-            let mut updated_pairs: Vec<(f64, f64, GlickoRating, Option<bool>)> = Vec::new();
-            for rm in &all_rates {
-                let rm_g = GlickoRating {
-                    rating: rm.rating,
-                    rd: rm.rd,
-                    sigma: rm.sigma,
-                };
-                let is_exact = (rm.rate - m.rate).abs() < 0.005;
-                let should_propagate = if is_win {
-                    rm.rate <= m.rate + 0.005
-                } else {
-                    rm.rate >= m.rate - 0.005
-                };
-                if should_propagate {
-                    let map_score = 1.0 - continuous_score;
-                    let next_rm = update_rating(
-                        rm_g,
-                        &[MatchOutcome {
-                            opponent: user_g,
-                            score: map_score,
-                        }],
-                        state.config.glicko_tau,
-                    );
-                    let map_won_inc = if is_exact { Some(!is_win) } else { None };
-                    updated_pairs.push((rm.rate, next_rm.rating, next_rm, map_won_inc));
-                } else {
-                    updated_pairs.push((rm.rate, rm.rating, rm_g, None));
-                }
-            }
-
-            // Enforce strict rate monotonicity across the beatmap's rate ladder
-            let mut mono: Vec<(f64, f64)> = updated_pairs.iter().map(|(r, v, _, _)| (*r, *v)).collect();
-            enforce_rate_monotonicity(&mut mono);
-            for (i, (rate, _, mut g, map_won)) in updated_pairs.into_iter().enumerate() {
-                g.rating = mono[i].1;
+            let propagated = propagate_map_rates(
+                &all_rates,
+                m.rate,
+                user_g,
+                continuous_score,
+                is_win,
+                state.config.glicko_tau,
+            );
+            for (rate, g, map_won) in propagated {
                 db.update_map_rating(m.beatmap_id, rate, g, map_won)?;
             }
 
@@ -390,4 +364,122 @@ fn build_synthetic_osu(map: &MapRow) -> String {
         }
     }
     s
+}
+
+pub fn propagate_map_rates(
+    all_rates: &[MapRow],
+    played_rate: f64,
+    user_g: GlickoRating,
+    continuous_score: f64,
+    is_win: bool,
+    tau: f64,
+) -> Vec<(f64, GlickoRating, Option<bool>)> {
+    let map_score = 1.0 - continuous_score;
+    let played_delta = all_rates
+        .iter()
+        .find(|rm| (rm.rate - played_rate).abs() < 0.005)
+        .map(|rm| {
+            let rm_g = GlickoRating {
+                rating: rm.rating,
+                rd: rm.rd,
+                sigma: rm.sigma,
+            };
+            let next_rm = update_rating(
+                rm_g,
+                &[MatchOutcome {
+                    opponent: user_g,
+                    score: map_score,
+                }],
+                tau,
+            );
+            next_rm.rating - rm.rating
+        })
+        .unwrap_or(0.0);
+
+    let mut updated_pairs: Vec<(f64, f64, f64, GlickoRating, Option<bool>)> =
+        Vec::with_capacity(all_rates.len());
+    for rm in all_rates {
+        let rm_g = GlickoRating {
+            rating: rm.rating,
+            rd: rm.rd,
+            sigma: rm.sigma,
+        };
+        let is_exact = (rm.rate - played_rate).abs() < 0.005;
+        let should_propagate = if is_win {
+            rm.rate <= played_rate + 0.005
+        } else {
+            rm.rate >= played_rate - 0.005
+        };
+        if should_propagate {
+            let next_rm = update_rating(
+                rm_g,
+                &[MatchOutcome {
+                    opponent: user_g,
+                    score: map_score,
+                }],
+                tau,
+            );
+            let map_won_inc = if is_exact { Some(!is_win) } else { None };
+            updated_pairs.push((
+                rm.rate,
+                next_rm.rating,
+                rm.seed_rating,
+                next_rm,
+                map_won_inc,
+            ));
+        } else {
+            let dist = (rm.rate - played_rate).abs();
+            let damping = 0.45 * (-dist / 0.25).exp() / (1.0 + rm.matches_played as f64);
+            let mut shifted = rm_g;
+            shifted.rating = (rm.rating + played_delta * damping).clamp(RATING_FLOOR, 2850.0);
+            updated_pairs.push((rm.rate, shifted.rating, rm.seed_rating, shifted, None));
+        }
+    }
+
+    let mut mono: Vec<(f64, f64, f64)> = updated_pairs
+        .iter()
+        .map(|(r, v, s, _, _)| (*r, *v, *s))
+        .collect();
+    enforce_rate_monotonicity_with_seed(&mut mono);
+
+    updated_pairs
+        .into_iter()
+        .enumerate()
+        .map(|(i, (rate, _, _, mut g, map_won))| {
+            g.rating = mono[i].1;
+            (rate, g, map_won)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use osupvm_core::db::Db;
+
+    #[test]
+    fn win_shifts_adjacent_rates_and_preserves_seed_monotonicity() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.seed_demo_catalog().unwrap();
+        let before = db.get_map_rates(1840595).unwrap();
+        let user_g = GlickoRating {
+            rating: 1350.0,
+            rd: 120.0,
+            sigma: 0.06,
+        };
+        let after = propagate_map_rates(&before, 1.0, user_g, 0.90, true, 0.5);
+        assert_eq!(after.len(), before.len());
+
+        // Played rate (1.0x) and sibling rate (1.1x) should both drop when beaten decisively, with 1.1x staying > 1.0x
+        let b10 = before.iter().find(|r| (r.rate - 1.0).abs() < 0.01).unwrap().rating;
+        let b11 = before.iter().find(|r| (r.rate - 1.1).abs() < 0.01).unwrap().rating;
+        let a10 = after.iter().find(|r| (r.0 - 1.0).abs() < 0.01).unwrap().1.rating;
+        let a11 = after.iter().find(|r| (r.0 - 1.1).abs() < 0.01).unwrap().1.rating;
+
+        assert!(a10 < b10, "expected 1.0x rating drop after player win");
+        assert!(a11 < b11, "expected damped shift on 1.1x sibling after 1.0x player win");
+        for w in after.windows(2) {
+            assert!(w[1].1.rating > w[0].1.rating, "monotonicity violated: {:?}", w);
+        }
+    }
 }

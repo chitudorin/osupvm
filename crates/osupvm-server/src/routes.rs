@@ -11,11 +11,16 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use osupvm_core::db::MapImportItem;
-use osupvm_core::glicko2::{expected_win_prob, pp_to_initial_rating, GlickoRating};
+use osupvm_core::db::{MapImportItem, MapRow};
+use osupvm_core::glicko2::{
+    expected_win_prob, infer_player_rating_from_plays, pp_to_initial_rating_for_keys, GlickoRating,
+    RATING_FLOOR,
+};
+use osupvm_core::mods::extract_rate;
 use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub fn api_router() -> Router<Arc<AppState>> {
@@ -145,15 +150,100 @@ async fn auth_osu_callback(
         .filter(|&p| p > 0.0)
         .unwrap_or(overall_pp * 0.75);
 
+    let pp_4k_rating = pp_to_initial_rating_for_keys(4, pp_4k);
+    let pp_7k_rating = pp_to_initial_rating_for_keys(7, pp_7k);
+
+    let is_new_user = {
+        let db = state.db.lock().unwrap();
+        db.get_user(me.id).ok().flatten().is_none()
+    };
+
+    let (init_4k, rd_4k, init_7k, rd_7k) = if is_new_user {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            state.osu.get_user_best_mania_scores(me.id, 100),
+        )
+        .await
+        {
+            Ok(Ok(best_scores)) if !best_scores.is_empty() => {
+                let ids: Vec<i64> = best_scores.iter().map(|s| s.beatmap_id).collect();
+                let catalog_rows = {
+                    let db = state.db.lock().unwrap();
+                    db.get_maps_by_beatmap_ids(&ids).unwrap_or_default()
+                };
+                let mut by_bid: HashMap<i64, Vec<MapRow>> = HashMap::new();
+                for r in catalog_rows {
+                    by_bid.entry(r.beatmap_id).or_default().push(r);
+                }
+                for rates in by_bid.values_mut() {
+                    rates.sort_by(|a, b| a.rate.total_cmp(&b.rate));
+                }
+
+                let mut plays_4k: Vec<(f64, f64, f64)> = Vec::new();
+                let mut plays_7k: Vec<(f64, f64, f64)> = Vec::new();
+
+                for (idx, s) in best_scores.iter().enumerate() {
+                    let has_disallowed_ease = s.mods.iter().any(|m| {
+                        matches!(
+                            m.acronym.to_ascii_uppercase().as_str(),
+                            "EZ" | "NF" | "HO" | "NR" | "CL"
+                        )
+                    });
+                    if has_disallowed_ease {
+                        continue;
+                    }
+                    let rate = extract_rate(&s.mods);
+                    if rate < 0.70 {
+                        continue;
+                    }
+                    let Some(rates) = by_bid.get(&s.beatmap_id) else {
+                        continue;
+                    };
+                    let Some((map_rating, rate_dist)) = interpolate_map_rating_at_rate(rates, rate) else {
+                        continue;
+                    };
+                    let keys = rates.first().map(|r| r.keys).unwrap_or(4);
+                    let weight = (1.0 / (1.0 + rate_dist * 4.0)) * 0.95f64.powi(idx as i32);
+                    let acc_pct = (s.accuracy * 100.0).clamp(50.0, 100.0);
+                    if keys == 7 {
+                        plays_7k.push((map_rating, acc_pct, weight));
+                    } else {
+                        plays_4k.push((map_rating, acc_pct, weight));
+                    }
+                }
+
+                let (r4, rd4) = infer_player_rating_from_plays(&plays_4k, pp_4k_rating);
+                let (r7, rd7) = infer_player_rating_from_plays(&plays_7k, pp_7k_rating);
+                tracing::info!(
+                    "Seeded new player {} ({}): 4K={r4:.0}±{rd4:.0} ({} matched), 7K={r7:.0}±{rd7:.0} ({} matched)",
+                    me.username,
+                    me.id,
+                    plays_4k.len(),
+                    plays_7k.len()
+                );
+                (r4, rd4, r7, rd7)
+            }
+            Ok(Err(e)) => {
+                tracing::debug!("Top-100 play lookup skipped for {}: {e}", me.id);
+                (pp_4k_rating, 165.0, pp_7k_rating, 165.0)
+            }
+            _ => (pp_4k_rating, 165.0, pp_7k_rating, 165.0),
+        }
+    } else {
+        (pp_4k_rating, 165.0, pp_7k_rating, 165.0)
+    };
+
     {
         let db = state.db.lock().unwrap();
-        if let Err(e) = db.upsert_user(
+        if let Err(e) = db.upsert_user_with_rd(
             me.id,
             &me.username,
             &me.avatar_url,
             &me.country_code,
-            pp_to_initial_rating(pp_4k),
-            pp_to_initial_rating(pp_7k),
+            init_4k,
+            rd_4k,
+            init_7k,
+            rd_7k,
         ) {
             tracing::error!("upsert_user failed: {e}");
             return Redirect::temporary("/?auth_error=db_error").into_response();
@@ -538,5 +628,91 @@ async fn get_admin_export_maps(
     match db.export_all_maps() {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+fn interpolate_map_rating_at_rate(rates: &[MapRow], target_rate: f64) -> Option<(f64, f64)> {
+    if rates.is_empty() || !target_rate.is_finite() {
+        return None;
+    }
+    let nearest_dist = rates
+        .iter()
+        .map(|r| (r.rate - target_rate).abs())
+        .fold(f64::INFINITY, f64::min);
+    if nearest_dist > 0.255 {
+        return None;
+    }
+    if rates.len() == 1 {
+        let est = (rates[0].rating + (target_rate - rates[0].rate) * 600.0).clamp(RATING_FLOOR, 2850.0);
+        return Some((est, nearest_dist));
+    }
+
+    let slope_between = |a: &MapRow, b: &MapRow| -> f64 {
+        let dr = (b.rate - a.rate).max(0.01);
+        let raw_slope = if a.seed_rating > 0.0 && b.seed_rating > a.seed_rating {
+            (b.seed_rating - a.seed_rating) / dr
+        } else {
+            (b.rating - a.rating) / dr
+        };
+        raw_slope.clamp(200.0, 1200.0)
+    };
+
+    let first = &rates[0];
+    if target_rate <= first.rate {
+        let slope = slope_between(first, &rates[1]);
+        let est = (first.rating + (target_rate - first.rate) * slope).clamp(RATING_FLOOR, 2850.0);
+        return Some((est, nearest_dist));
+    }
+
+    let last = &rates[rates.len() - 1];
+    if target_rate >= last.rate {
+        let slope = slope_between(&rates[rates.len() - 2], last);
+        let est = (last.rating + (target_rate - last.rate) * slope).clamp(RATING_FLOOR, 2850.0);
+        return Some((est, nearest_dist));
+    }
+
+    for w in rates.windows(2) {
+        if target_rate >= w[0].rate && target_rate <= w[1].rate {
+            let dr = (w[1].rate - w[0].rate).max(1e-6);
+            let t = ((target_rate - w[0].rate) / dr).clamp(0.0, 1.0);
+            let est = w[0].rating + (w[1].rating - w[0].rating) * t;
+            return Some((est.clamp(RATING_FLOOR, 2850.0), nearest_dist));
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use osupvm_core::db::Db;
+
+    #[test]
+    fn interpolates_and_extrapolates_catalog_rates_for_top_plays() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.seed_demo_catalog().unwrap();
+        let mut rates = db.get_map_rates(1840595).unwrap();
+        rates.sort_by(|a, b| a.rate.total_cmp(&b.rate));
+
+        let (nm, d_nm) = interpolate_map_rating_at_rate(&rates, 1.0).unwrap();
+        assert!(d_nm < 1e-6);
+        let exact_nm = rates.iter().find(|r| (r.rate - 1.0).abs() < 0.01).unwrap();
+        assert!((nm - exact_nm.rating).abs() < 1e-6);
+
+        let (mid, d_mid) = interpolate_map_rating_at_rate(&rates, 1.05).unwrap();
+        assert!((d_mid - 0.05).abs() < 1e-6);
+        let r10 = rates.iter().find(|r| (r.rate - 1.0).abs() < 0.01).unwrap().rating;
+        let r11 = rates.iter().find(|r| (r.rate - 1.1).abs() < 0.01).unwrap().rating;
+        assert!(mid > r10 && mid < r11);
+
+        // 1.5x DT play extrapolates cleanly from 1.2x..1.3x
+        let (dt, d_dt) = interpolate_map_rating_at_rate(&rates, 1.5).unwrap();
+        assert!((d_dt - 0.2).abs() < 1e-6);
+        let r13 = rates.iter().find(|r| (r.rate - 1.3).abs() < 0.01).unwrap().rating;
+        assert!(dt > r13);
+
+        // Way out of range rejected
+        assert!(interpolate_map_rating_at_rate(&rates, 1.8).is_none());
     }
 }

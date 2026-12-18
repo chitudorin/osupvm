@@ -11,8 +11,13 @@ Log in with your osu! account in the browser, click **Queue** (ranked) or **Prac
 - **Strictly clientless & osu!lazer-only:** Authenticates via osu! API v2 OAuth2, validates custom lazer speed mods (`DT`/`NC`/`HT`/`DC` `speed_change`), and rejects osu!stable / Classic (`CL`) and disallowed mods (`NF`, `EZ`, `HO`, `NR`, `DA`, `RD`, etc.).
 - **Dual 4K & 7K Ladders:** Independent player ratings, map ratings, leaderboards, and skillset profiles for 4K and 7K.
 - **Upgraded Glicko-2+ Rating Engine:**
+  - **4-Stage Initial Map Elo Seeding (`osupvm-indexer`):**
+    1. **Primary (`ms-calc`, MIT):** ManiaScope's biomechanical accuracy-loss model across 4K & 7K, RC & LN, OD hit windows, and custom rates, mapped onto keymode-calibrated Dan Elo curves (`rosu-pp` stars kept for display).
+    2. **Secondary Ensemble + Dynamic RD:** Blends **XDC1** (MIT, 4K Rice ≥ 10th Dan) and **Proj7k** (MIT, 7K) to sharpen top-end estimates and set disagreement-driven initial `RD` (`85–220`).
+    3. **Empirical Cold-Start Calibration:** Reads ManiaScope's `public.msp` `mb`/`mbr` residuals via HTTP Range (header-only, ~3 MB cached) plus non-censored live osu! API v2 tail-accuracy/pass-rate calibration for brand-new/future ranked maps.
+    4. **Rate-Curve Preservation:** Damped whole-beatmap shift + seed-aware rate monotonicity lets 1 match calibrate sibling rates without distorting per-chart rate elasticity.
+  - **Player Top-100 Seeding:** New players signing in with osu! are seeded on the exact same Elo scale by matching their `scores/best` top-100 mania plays against the catalog (with keymode-specific 4K/7K pp fallback).
   - **Continuous accuracy-margin outcomes** centered at `95.0%` (99% beats 95.1%, and a 94.5% near-miss loses less than an 85% run) for faster convergence than pure binary win/loss.
-  - **Monotonic rate curves** across a beatmap's rate ladder (`0.85x–1.50x`) so faster rates never invert below slower rates.
   - **6-axis player skillset offsets** (`Stream`, `Chordstream`, `Jack`, `Tech`, `LN`, `Stamina`) powering **"Practice Weakest Skill"** matchmaking.
   - **Tetr.io-style rank tiers** (`D` at 500 up to `X` at 2400).
 - **Server-Side Replay UR & Coaching (Zero Client Install):** Because osu!lazer saves a replay for every submitted passing score, a throttled background worker downloads `.osr` replays from osu! API v2, pairs them with cached `.osu` chart text, and extracts:
@@ -21,9 +26,9 @@ Log in with your osu! account in the browser, click **Queue** (ranked) or **Prac
   - LN release offset & early-release percentage
   - Top 3 weakest 10-second sections aligned to the chart's pattern timeline (`Jack`, `Chordstream`, `Tech`, `LN`, `Stream`)
 - **Ultra-Low Memory Architecture (~40–75 MB live RAM):**
-  - Single **Rust** binary (`axum` + embedded **SQLite WAL** with 16 MB page cache + in-memory leaderboards — no Redis, no Postgres/MySQL, no Node runtime, no GPU).
+  - Single **Rust** binary (`axum` + embedded **SQLite WAL** with 16 MB page cache + in-memory leaderboards — no Redis, no Postgres/MySQL, no Node runtime, no GPU). Heavy calculators (`ms-calc`, XDC1, Proj7k) stay isolated in `osupvm-indexer`.
   - Runs comfortably on a **256–512 MB RAM** VPS or Cloud Run container (`min-instances=0` scale-to-zero).
-  - Optional **Cloud Firestore write-through persistence** with **64-shard beatmap storage** (`map_shards/shard_00..shard_63`), keeping cold-start hydration at ≤ 64 Firestore reads for up to ~10,000 beatmaps.
+  - Optional **Cloud Firestore write-through persistence** with **64 gzip-compressed map shards** (`map_shards/shard_00..shard_63`), keeping cold-start hydration at ≤ 64 Firestore reads and minimal Enterprise read/write KiB units.
   - Map indexing runs **offline or via daily GitHub Actions** (`osupvm-indexer`) so heavy chart calculation never touches the live server's RAM.
 
 ---
@@ -78,7 +83,7 @@ Log in with your osu! account in the browser, click **Queue** (ranked) or **Prac
 Keep map seeding completely off your live server by running `osupvm-indexer` locally or via the included daily GitHub Action (`.github/workflows/index-maps.yml`). API uploads are automatically grouped by Firestore shard (`beatmap_id % 64`) so each shard document is written once per bulk upload:
 
 ```bash
-# Fetch ranked 4K & 7K maps from osu! API v2, calculate exact osu!lazer stars across rates via rosu-pp, and push to your live server
+# Fetch ranked 4K & 7K maps from osu! API v2, seed via ms-calc + XDC1/Proj7k + empirical priors, and push to your live server
 cargo run --release -p osupvm-indexer -- fetch-osu \
   --pages 10 \
   --sort plays_desc \
@@ -86,14 +91,18 @@ cargo run --release -p osupvm-indexer -- fetch-osu \
   --max-maps 500 \
   --concurrency 10 \
   --rates 0.85,0.9,1.0,1.1,1.2,1.3 \
+  --maniascope-public auto \
+  --calibrate-scores \
   --api-url https://your-domain.com/api/admin/maps/import
 
-# Recalculate exact osu!lazer star ratings (via rosu-pp) for all existing maps on a live server
+# Recalculate outdated maps on a live server with the 4-stage ms-calc-v2 pipeline
 cargo run --release -p osupvm-indexer -- recalculate \
   --api-url https://your-domain.com \
-  --only-outdated
+  --only-outdated \
+  --maniascope-public auto \
+  --calibrate-scores
 
-# Or import pre-computed ratings from ManiaScope (ms-calc) or XDC1 JSON
+# Or import pre-computed external JSON ratings
 cargo run --release -p osupvm-indexer -- import-external \
   --json ratings.json \
   --api-url https://your-domain.com/api/admin/maps/import

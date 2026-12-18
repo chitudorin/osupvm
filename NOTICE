@@ -17,12 +17,13 @@ Acknowledgments & Upstream Influences
    Concept of Player-vs-Map Glicko-2 rating, monotonic rate propagation, and
    Tetr.io-style rank tiers.
 
-2. ManiaScope
+2. ManiaScope (ms-calc)
    Copyright (c) 2026 robby250
    License: MIT (excluding crates/ms-osumem which is not used here)
    https://github.com/robby250/maniascope
-   Inspiration for multi-skill difficulty breakdown, rate-elasticity seeding,
-   and offline ms-calc integration format.
+   Primary biomechanical difficulty calculator (crates/ms-calc), population-
+   fitted accuracy-loss calibration, 4K/7K Dan curves, and empirical residual
+   offset schema integrated offline inside osupvm-indexer.
 
 3. osu! / osu!lazer Judgement Semantics
    Copyright (c) ppy Pty Ltd
@@ -31,10 +32,14 @@ Acknowledgments & Upstream Influences
    osu!lazer mania hit window and hold-release semantics used in server-side
    replay UR/diagnostic simulation.
 
-4. Optional External Seeders (Not Bundled)
+4. Secondary 4K & 7K Estimators (osupvm-indexer only)
    - XDC1 by TheBagelOfMan (MIT, https://github.com/TheBagelOfMan/xdc1) —
-     if used via osupvm-indexer's external seeder hook, please notify the author
-     as requested in its README.
+     bundled inside crates/osupvm-indexer/cpp/xdc1.cpp for 4K high-tier Rice
+     ensemble blending and disagreement RD calibration (notify the author via
+     Discord `thebagelofman` when deploying, as requested in its README).
+   - Proj7k by ka1z07 (MIT, https://github.com/ka1z07/proj7k, spec v0.2.3 via
+     LeoBlackMT/osumania_map_analyser) — pure-Rust port in
+     crates/osupvm-indexer/src/proj7k.rs for 7K ensemble cross-checking.
 
 osu! and osu!lazer are trademarks of ppy Pty Ltd. osuPvM is an unaffiliated
 third-party community tool. Beatmaps remain the property of their respective
