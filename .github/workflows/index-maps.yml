@@ -13,12 +13,35 @@ on:
           - fetch
           - recalculate
         default: "fetch"
+      status:
+        description: "osu! beatmapset status filter (fetch mode)"
+        type: choice
+        options:
+          - leaderboard
+          - ranked
+          - loved
+        default: "leaderboard"
+      sort:
+        description: "osu! beatmapset sort order (fetch mode)"
+        type: choice
+        options:
+          - ranked_desc
+          - plays_desc
+          - favourites_desc
+          - rating_desc
+        default: "ranked_desc"
+      query:
+        description: "Optional osu! search query, e.g. keys=7 or keys=4 (fetch mode)"
+        default: ""
       pages:
         description: "Number of osu! beatmapset search pages (50 sets/page, fetch mode)"
         default: "3"
       max_maps:
         description: "Maximum beatmaps to process (0 = unlimited)"
         default: "0"
+      concurrency:
+        description: "Concurrent .osu fetches (1-16)"
+        default: "6"
 
 jobs:
   index:
@@ -45,8 +68,12 @@ jobs:
           OSUPVM_API_URL: ${{ secrets.OSUPVM_API_URL }}
         run: |
           cargo run --release -p osupvm-indexer -- fetch-osu \
+            --status "${{ github.event.inputs.status || 'leaderboard' }}" \
+            --sort "${{ github.event.inputs.sort || 'ranked_desc' }}" \
+            --query "${{ github.event.inputs.query || '' }}" \
             --pages "${{ github.event.inputs.pages || '3' }}" \
             --max-maps "${{ github.event.inputs.max_maps || '0' }}" \
+            --concurrency "${{ github.event.inputs.concurrency || '6' }}" \
             --maniascope-public auto \
             --calibrate-scores \
             --api-url "$OSUPVM_API_URL/api/admin/maps/import"
@@ -61,6 +88,7 @@ jobs:
           cargo run --release -p osupvm-indexer -- recalculate \
             --only-outdated \
             --max-maps "${{ github.event.inputs.max_maps || '0' }}" \
+            --concurrency "${{ github.event.inputs.concurrency || '6' }}" \
             --maniascope-public auto \
             --calibrate-scores \
             --api-url "$OSUPVM_API_URL"

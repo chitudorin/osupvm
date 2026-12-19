@@ -126,13 +126,20 @@ impl FirestoreStore {
         Ok(tok)
     }
 
-    async fn list_collection_payloads(&self, collection: &str) -> Result<Vec<(String, String)>> {
+    async fn for_each_collection_payload<F>(
+        &self,
+        collection: &str,
+        page_size: usize,
+        mut on_doc: F,
+    ) -> Result<()>
+    where
+        F: FnMut(String, String) -> Result<()>,
+    {
         let token = self.access_token().await?;
-        let mut out = Vec::new();
         let mut page_token: Option<String> = None;
 
         loop {
-            let mut url = format!("{}/{collection}?pageSize=300", self.base_url());
+            let mut url = format!("{}/{collection}?pageSize={page_size}", self.base_url());
             if let Some(ref pt) = page_token {
                 url.push_str("&pageToken=");
                 url.push_str(&urlencoding::encode(pt));
@@ -159,7 +166,7 @@ impl FirestoreStore {
                         .and_then(|v| v.get("stringValue"))
                         .and_then(|s| s.as_str())
                     {
-                        out.push((doc_id, p.to_string()));
+                        on_doc(doc_id, p.to_string())?;
                     }
                 }
             }
@@ -172,6 +179,16 @@ impl FirestoreStore {
             }
         }
 
+        Ok(())
+    }
+
+    async fn list_collection_payloads(&self, collection: &str) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        self.for_each_collection_payload(collection, 300, |doc_id, payload| {
+            out.push((doc_id, payload));
+            Ok(())
+        })
+        .await?;
         Ok(out)
     }
 
@@ -201,26 +218,23 @@ impl FirestoreStore {
     }
 
     /// Hydrate local SQLite cache from Cloud Firestore on server startup.
-    /// Reads sharded `map_shards` (<= 64 docs) and automatically migrates & deletes any legacy `maps/*` docs.
+    /// Streams sharded `map_shards` (<= 64 docs) page-by-page into SQLite so peak startup RAM
+    /// stays minimal even with 20k+ maps, and migrates any legacy `maps/*` docs.
     pub async fn hydrate_db(&self, db: &mut Db, dev_mode: bool) -> Result<(usize, usize, usize)> {
-        // 1. Load sharded maps (at most 64 Firestore reads!)
-        let shard_payloads = self.list_collection_payloads("map_shards").await?;
-        let mut map_rows = Vec::new();
-        for (_, p) in &shard_payloads {
-            if let Ok(rows) = decode_shard_payload(p) {
-                for r in rows {
-                    if !dev_mode && r.seed_source == "demo-seed" {
-                        continue;
-                    }
-                    map_rows.push(r);
+        // 1. Stream sharded maps (at most 64 Firestore reads, decoded & inserted one shard at a time)
+        let mut maps_restored = 0usize;
+        self.for_each_collection_payload("map_shards", 16, |_, payload| {
+            if let Ok(mut rows) = decode_shard_payload(&payload) {
+                if !dev_mode {
+                    rows.retain(|r| r.seed_source != "demo-seed");
+                }
+                if !rows.is_empty() {
+                    maps_restored += db.restore_map_rows(&rows)?;
                 }
             }
-        }
-        let mut maps_restored = if !map_rows.is_empty() {
-            db.restore_map_rows(&map_rows)?
-        } else {
-            0
-        };
+            Ok(())
+        })
+        .await?;
 
         // 2. One-time auto-migration of any legacy unsharded `maps/{beatmap_id}` documents
         let legacy_maps = self.list_collection_payloads("maps").await?;

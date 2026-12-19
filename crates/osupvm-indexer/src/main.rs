@@ -60,6 +60,9 @@ enum Command {
         /// Number of osu! beatmapset search pages to fetch (50 sets per page)
         #[arg(long, default_value_t = 5)]
         pages: usize,
+        /// osu! beatmapset status filter: leaderboard (ranked+loved), ranked, loved
+        #[arg(long, default_value = "leaderboard")]
+        status: String,
         /// osu! search sort order: ranked_desc, plays_desc, favourites_desc, rating_desc
         #[arg(long, default_value = "ranked_desc")]
         sort: String,
@@ -438,6 +441,7 @@ async fn main() -> Result<()> {
 
         Command::FetchOsu {
             pages,
+            status,
             sort,
             query,
             concurrency,
@@ -454,6 +458,7 @@ async fn main() -> Result<()> {
             calibrate_scores,
             cache_dir,
         } => {
+            let osu_status = normalize_osu_status(&status)?;
             let rate_list = Arc::new(parse_rates(&rates)?);
             let (seeder, empirical_store) = init_seeder(
                 &maniascope_public,
@@ -463,22 +468,58 @@ async fn main() -> Result<()> {
             )
             .await;
 
-            let mut existing_ids = std::collections::HashSet::new();
-            if let Some(ref db_path) = db {
-                if let Ok(conn) = Db::open(db_path) {
-                    if let Ok(ids) = conn.existing_beatmap_ids() {
-                        existing_ids = ids;
-                    }
-                }
-            }
-            if !existing_ids.is_empty() {
-                tracing::info!("Skipping {} beatmaps already present in DB", existing_ids.len());
-            }
-
             let http = reqwest::Client::builder()
                 .user_agent("osuPvM-Indexer/0.2")
                 .timeout(std::time::Duration::from_secs(20))
                 .build()?;
+
+            let mut existing_ids = std::collections::HashSet::new();
+            if let Some(ref db_path) = db {
+                if let Ok(conn) = Db::open(db_path) {
+                    if let Ok(ids) = conn.existing_beatmap_ids() {
+                        existing_ids.extend(ids);
+                    }
+                }
+            }
+            if let Some(ref url) = api_url {
+                if let Some(ref token) = admin_token {
+                    let export_url = format!("{}?ids_only=true", normalize_export_url(url));
+                    match http
+                        .get(&export_url)
+                        .bearer_auth(token)
+                        .timeout(std::time::Duration::from_secs(120))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            if let Ok(rows) = resp.json::<Vec<ExportIdEntry>>().await {
+                                let before = existing_ids.len();
+                                for r in rows {
+                                    existing_ids.insert(r.beatmap_id());
+                                }
+                                tracing::info!(
+                                    "Loaded {} existing beatmap IDs from live server ({})",
+                                    existing_ids.len() - before,
+                                    export_url
+                                );
+                            }
+                        }
+                        Ok(resp) => {
+                            tracing::warn!(
+                                "Could not fetch existing IDs from {export_url}: HTTP {}",
+                                resp.status()
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!("Could not fetch existing IDs from {export_url}: {e}");
+                        }
+                    }
+                }
+            }
+            if !existing_ids.is_empty() {
+                tracing::info!("Skipping {} beatmaps already present in catalog", existing_ids.len());
+            }
+
             let access_token = fetch_osu_app_token(&http, &osu_client_id, &osu_client_secret).await?;
 
             // Collect candidate beatmaps across pages first (deduped + skip already indexed)
@@ -487,7 +528,7 @@ async fn main() -> Result<()> {
             let mut cursor: Option<String> = None;
             for page in 0..pages {
                 let mut url = format!(
-                    "https://osu.ppy.sh/api/v2/beatmapsets/search?m=3&s=ranked&sort={sort}"
+                    "https://osu.ppy.sh/api/v2/beatmapsets/search?m=3&s={osu_status}&sort={sort}"
                 );
                 if !query.trim().is_empty() {
                     url.push_str("&q=");
@@ -497,15 +538,23 @@ async fn main() -> Result<()> {
                     url.push_str("&cursor_string=");
                     url.push_str(c);
                 }
-                let resp: SearchResp = http
-                    .get(&url)
-                    .bearer_auth(&access_token)
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
-                tracing::info!("Page {}/{pages} ({sort}): {} beatmapsets", page + 1, resp.beatmapsets.len());
+                let mut resp_opt: Option<SearchResp> = None;
+                for attempt in 0..4 {
+                    let res = http.get(&url).bearer_auth(&access_token).send().await?;
+                    let code = res.status().as_u16();
+                    if res.status().is_success() {
+                        resp_opt = Some(res.json().await?);
+                        break;
+                    } else if (code == 429 || code >= 500) && attempt < 3 {
+                        let backoff_ms = 1500u64 * (1u64 << attempt);
+                        tracing::warn!("Search page {} got HTTP {code}; backing off {backoff_ms}ms...", page + 1);
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    } else {
+                        res.error_for_status()?;
+                    }
+                }
+                let resp = resp_opt.ok_or_else(|| anyhow::anyhow!("search page {} failed after retries", page + 1))?;
 
                 for set in resp.beatmapsets {
                     for bm in set.beatmaps {
@@ -538,6 +587,13 @@ async fn main() -> Result<()> {
                         break;
                     }
                 }
+                if pages <= 20 || (page + 1) % 10 == 0 || page + 1 == pages || (max_maps > 0 && candidates.len() >= max_maps) {
+                    tracing::info!(
+                        "Page {}/{pages} ({osu_status}/{sort}): {} new candidate 4K/7K beatmaps so far",
+                        page + 1,
+                        candidates.len()
+                    );
+                }
                 if max_maps > 0 && candidates.len() >= max_maps {
                     break;
                 }
@@ -545,8 +601,15 @@ async fn main() -> Result<()> {
                 if cursor.is_none() {
                     break;
                 }
+                if page + 1 < pages {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                }
             }
             let total = candidates.len();
+            if total == 0 {
+                tracing::info!("No new candidate 4K/7K beatmaps found across searched pages.");
+                return Ok(());
+            }
             tracing::info!("Found {total} new candidate 4K/7K beatmaps; analyzing with concurrency={concurrency}...");
 
             let sem = Arc::new(Semaphore::new(concurrency.clamp(1, 16)));
@@ -1016,6 +1079,31 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ExportIdEntry {
+    Id(i64),
+    Row { beatmap_id: i64 },
+}
+
+impl ExportIdEntry {
+    fn beatmap_id(&self) -> i64 {
+        match *self {
+            ExportIdEntry::Id(id) => id,
+            ExportIdEntry::Row { beatmap_id } => beatmap_id,
+        }
+    }
+}
+
+fn normalize_osu_status(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "leaderboard" | "ranked+loved" | "both" => Ok("leaderboard"),
+        "ranked" => Ok("ranked"),
+        "loved" => Ok("loved"),
+        other => bail!("unsupported --status '{other}'; expected one of: leaderboard, ranked, loved"),
+    }
+}
+
 fn normalize_import_url(url: &str) -> String {
     let trimmed = url.trim_end_matches('/');
     if trimmed.ends_with("/api/admin/maps/import") {
@@ -1050,6 +1138,39 @@ fn parse_rates(s: &str) -> Result<Vec<f64>> {
     Ok(out)
 }
 
+async fn post_import_batch(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    payload: &[&MapImportItem],
+) -> Result<()> {
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match http.post(url).bearer_auth(token).json(payload).send().await {
+            Ok(res) if res.status().is_success() => return Ok(()),
+            Ok(res) => {
+                let status = res.status();
+                let body = res.text().await.unwrap_or_default();
+                let retryable = status.is_server_error() || status.as_u16() == 429;
+                last_err = Some(anyhow::anyhow!("HTTP {status} from {url}: {body}"));
+                if !retryable || attempt == 2 {
+                    break;
+                }
+            }
+            Err(e) => {
+                last_err = Some(e.into());
+                if attempt == 2 {
+                    break;
+                }
+            }
+        }
+        let delay = 2000u64 * (1u64 << attempt);
+        tracing::warn!("Import batch failed (attempt {}); retrying in {delay}ms...", attempt + 1);
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("import batch failed")))
+}
+
 async fn deliver_items(
     items: &[MapImportItem],
     db_path: Option<PathBuf>,
@@ -1061,15 +1182,16 @@ async fn deliver_items(
         let n = db.upsert_maps(items)?;
         tracing::info!("Upserted {n} rows into {}", path.display());
     }
-    if let Some(url) = api_url {
+    if let Some(raw_url) = api_url {
+        let url = normalize_import_url(&raw_url);
         let token = admin_token.ok_or_else(|| anyhow::anyhow!("--admin-token required for --api-url"))?;
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(90))
+            .timeout(std::time::Duration::from_secs(120))
             .build()?;
         // Group by Firestore shard (beatmap_id % 64) so each shard document is written once per bulk upload
         let mut by_shard: Vec<Vec<&MapImportItem>> = vec![Vec::new(); 64];
         for item in items {
-            let shard = (item.beatmap_id.abs() % 64) as usize;
+            let shard = (item.beatmap_id.unsigned_abs() % 64) as usize;
             by_shard[shard].push(item);
         }
         let mut batch: Vec<&MapImportItem> = Vec::with_capacity(500);
@@ -1079,23 +1201,13 @@ async fn deliver_items(
                 continue;
             }
             if !batch.is_empty() && batch.len() + shard_items.len() > 500 {
-                http.post(&url)
-                    .bearer_auth(&token)
-                    .json(&batch)
-                    .send()
-                    .await?
-                    .error_for_status()?;
+                post_import_batch(&http, &url, &token, &batch).await?;
                 batches_sent += 1;
                 batch.clear();
             }
             if shard_items.len() > 500 {
                 for chunk in shard_items.chunks(500) {
-                    http.post(&url)
-                        .bearer_auth(&token)
-                        .json(chunk)
-                        .send()
-                        .await?
-                        .error_for_status()?;
+                    post_import_batch(&http, &url, &token, chunk).await?;
                     batches_sent += 1;
                 }
             } else {
@@ -1103,15 +1215,35 @@ async fn deliver_items(
             }
         }
         if !batch.is_empty() {
-            http.post(&url)
-                .bearer_auth(&token)
-                .json(&batch)
-                .send()
-                .await?
-                .error_for_status()?;
+            post_import_batch(&http, &url, &token, &batch).await?;
             batches_sent += 1;
         }
         tracing::info!("Uploaded {} rows to {url} in {batches_sent} shard-aligned batches", items.len());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_osu_status_values() {
+        assert_eq!(normalize_osu_status("leaderboard").unwrap(), "leaderboard");
+        assert_eq!(normalize_osu_status("RANKED").unwrap(), "ranked");
+        assert_eq!(normalize_osu_status(" loved ").unwrap(), "loved");
+        assert!(normalize_osu_status("graveyard").is_err());
+    }
+
+    #[test]
+    fn normalizes_admin_api_urls() {
+        assert_eq!(
+            normalize_import_url("https://osupvm.example.com"),
+            "https://osupvm.example.com/api/admin/maps/import"
+        );
+        assert_eq!(
+            normalize_export_url("https://osupvm.example.com/api/admin/maps/import"),
+            "https://osupvm.example.com/api/admin/maps/export"
+        );
+    }
 }

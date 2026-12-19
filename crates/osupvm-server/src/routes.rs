@@ -610,8 +610,14 @@ async fn post_admin_import_maps(
     }
 }
 
+#[derive(Deserialize)]
+struct ExportMapsQuery {
+    ids_only: Option<bool>,
+}
+
 async fn get_admin_export_maps(
     headers: HeaderMap,
+    Query(q): Query<ExportMapsQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
     if state.config.admin_token.is_empty() {
@@ -625,9 +631,16 @@ async fn get_admin_export_maps(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Invalid admin token" }))).into_response();
     }
     let db = state.db.lock().unwrap();
-    match db.export_all_maps() {
-        Ok(rows) => Json(rows).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    if q.ids_only.unwrap_or(false) {
+        match db.all_beatmap_ids() {
+            Ok(ids) => Json(ids).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        }
+    } else {
+        match db.export_all_maps() {
+            Ok(rows) => Json(rows).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        }
     }
 }
 
