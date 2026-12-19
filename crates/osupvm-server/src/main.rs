@@ -10,7 +10,7 @@ use crate::firestore::FirestoreStore;
 use crate::matchmaker::MATCH_TIMEOUT_SECS;
 use crate::osu_api::OsuApiClient;
 use crate::state::{AppConfig, AppState, LeaderboardCache};
-use crate::submission::settle_match;
+use crate::submission::settle_abandon;
 use axum::Router;
 use osupvm_core::db::Db;
 use osupvm_core::osu_parser::parse_and_analyze_osu;
@@ -82,7 +82,7 @@ async fn main() -> anyhow::Result<()> {
                         .unwrap_or_default()
                 };
                 for m in expired {
-                    if let Err(e) = settle_match(&st, m.match_id, "TIMEOUT", None, None, None, false, false).await {
+                    if let Err(e) = settle_abandon(&st, m.match_id, "TIMEOUT").await {
                         tracing::warn!("timeout cleanup failed for match {}: {e}", m.match_id);
                     }
                 }

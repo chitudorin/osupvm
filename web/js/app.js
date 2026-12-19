@@ -460,6 +460,13 @@ async function handleSubmitScore(payload = {}, silent = false) {
   try {
     const res = await api.submitMatch(payload);
     if (!res.success) {
+      if (res.match_row && state.ongoing && state.ongoing.match && res.match_row.match_id === state.ongoing.match.match_id) {
+        const prevAcc = state.ongoing.match.accuracy;
+        state.ongoing.match = res.match_row;
+        if (prevAcc !== res.match_row.accuracy && state.route === 'play') {
+          renderPlayView();
+        }
+      }
       if (!silent) {
         showToast(res.message || 'No qualifying osu!lazer score found yet.', 'info');
       }
@@ -509,24 +516,36 @@ async function handleResign() {
     renderPlayView();
     return;
   }
+  const btn = document.getElementById('btn-resign');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Settling…';
+  }
   try {
     clearMatchIntervals();
     state.autoPollEnabled = false;
     state.resignArmed = false;
     const res = await api.resignMatch();
+    const matchRow = res.match_row;
+    const analysis = res.analysis || null;
     state.lastResult = {
-      match_row: res.match_row,
+      match_row: matchRow,
       map: res.map || (state.ongoing && state.ongoing.map) || null,
       rating_delta: res.rating_delta,
       new_rating: res.new_rating,
       message: res.message || 'Match resigned.',
-      analysis: null,
-      analysisStatus: 'unavailable',
+      analysis,
+      analysisStatus: analysis ? 'ready' : matchRow && matchRow.score_id ? 'queued' : 'unavailable',
     };
     state.ongoing = null;
     await refreshSession();
-    showToast('Match resigned.', 'info');
+    const outcome = matchRow ? matchRow.result : 'RESIGN';
+    showToast(res.message || 'Match resigned.', outcome === 'WIN' ? 'success' : 'info');
     renderPlayView();
+
+    if (state.lastResult.analysisStatus === 'queued' && matchRow) {
+      startPostMatchAnalysisPoll(matchRow.match_id);
+    }
   } catch (err) {
     state.resignArmed = false;
     showToast(err.message, 'error');
@@ -1012,6 +1031,11 @@ function renderActiveMatch(main) {
           <div class="eyebrow">Time Remaining</div>
           <div class="match-timer${timerCls}" id="active-match-timer">${fmtTimer(remaining_sec)}</div>
           <div class="mono text-xs muted" style="margin-top:4px;">Target ≥ <strong class="c-emerald">${Number(match.target_acc).toFixed(1)}%</strong></div>
+          ${
+            match.accuracy !== null && match.accuracy !== undefined
+              ? `<div class="mono text-xs c-amber" style="margin-top:2px;">Best: <strong>${Number(match.accuracy).toFixed(2)}%</strong></div>`
+              : ''
+          }
         </div>
       </div>
 
@@ -1076,8 +1100,12 @@ function renderActiveMatch(main) {
           ${
             state.resignArmed
               ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-resign">Cancel</button>
-                 <button type="button" class="btn btn-danger" id="btn-resign">Confirm Resign</button>`
-              : `<button type="button" class="btn btn-danger" id="btn-resign">Resign</button>`
+                 <button type="button" class="btn btn-danger" id="btn-resign" title="Checks osu!lazer for your best passing score on this map and settles with continuous accuracy Elo">${
+                   match.accuracy !== null && match.accuracy !== undefined
+                     ? `Confirm Resign (Settle ${Number(match.accuracy).toFixed(2)}%)`
+                     : 'Confirm Resign'
+                 }</button>`
+              : `<button type="button" class="btn btn-danger" id="btn-resign" title="Resign (automatically uses your best valid osu!lazer pass on this map for reduced near-miss Elo loss)">Resign</button>`
           }
         </div>
       </div>

@@ -4,7 +4,7 @@ use crate::auth::{
 };
 use crate::matchmaker::{matchmake, QueueParams, MATCH_TIMEOUT_SECS};
 use crate::state::AppState;
-use crate::submission::{settle_match, verify_and_submit};
+use crate::submission::{settle_abandon, verify_and_submit};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -465,7 +465,7 @@ async fn post_resign(headers: HeaderMap, State(state): State<Arc<AppState>>) -> 
     let Some(m) = ongoing else {
         return Json(json!({ "success": false, "message": "No active match" })).into_response();
     };
-    match settle_match(&state, m.match_id, "RESIGN", None, None, None, false, false).await {
+    match settle_abandon(&state, m.match_id, "RESIGN").await {
         Ok(res) => Json(res).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
@@ -480,6 +480,7 @@ async fn get_match_analysis(Path(match_id): Path<i64>, State(state): State<Arc<A
                 .get_match(match_id)
                 .ok()
                 .flatten()
+                .filter(|m| m.result != "ONGOING")
                 .and_then(|m| m.score_id)
                 .is_some();
             Json(json!({

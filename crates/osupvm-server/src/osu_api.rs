@@ -169,7 +169,7 @@ impl OsuApiClient {
     pub async fn get_recent_mania_scores(&self, user_id: i64) -> Result<Vec<OsuLazerScore>> {
         let token = self.get_app_token().await?;
         let url = format!(
-            "https://osu.ppy.sh/api/v2/users/{user_id}/scores/recent?mode=mania&include_fails=0&limit=10"
+            "https://osu.ppy.sh/api/v2/users/{user_id}/scores/recent?mode=mania&include_fails=0&limit=25"
         );
         let res = self
             .http

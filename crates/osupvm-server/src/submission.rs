@@ -1,3 +1,4 @@
+use crate::osu_api::OsuLazerScore;
 use crate::state::AppState;
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
@@ -11,6 +12,7 @@ use osupvm_core::osu_parser::parse_and_analyze_osu;
 use osupvm_core::replay::{simulate_demo_analysis, ReplayAnalysis};
 use serde::Serialize;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SubmissionResult {
@@ -148,7 +150,7 @@ pub async fn settle_match(
 
     let msg = match (result_kind, accuracy_pct) {
         ("WIN", Some(acc)) => format!("Verified {acc:.2}% lazer score — Victory!"),
-        ("LOSS", Some(acc)) => format!("Submitted {acc:.2}% lazer score (needed {target_acc:.2}%)."),
+        ("LOSS", Some(acc)) => format!("Settled with {acc:.2}% lazer score (needed {target_acc:.2}%)."),
         ("RESIGN", _) => "Match resigned.".into(),
         ("TIMEOUT", _) => "Match timed out.".into(),
         _ => "Match settled.".into(),
@@ -163,6 +165,213 @@ pub async fn settle_match(
         new_rating,
         analysis: None,
     })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidAttempt {
+    pub score_id: i64,
+    pub accuracy_pct: f64,
+    pub played_rate: f64,
+    pub passed: bool,
+    pub has_replay: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttemptLookup {
+    Found(ValidAttempt),
+    NoRecentScores,
+    NoneOnAssignedMap,
+    Rejected(String),
+}
+
+pub fn select_best_valid_attempt(
+    scores: &[OsuLazerScore],
+    beatmap_id: i64,
+    target_rate: f64,
+    started_at: DateTime<Utc>,
+) -> AttemptLookup {
+    let recent_after: Vec<&OsuLazerScore> = scores
+        .iter()
+        .filter(|s| {
+            DateTime::parse_from_rfc3339(&s.ended_at)
+                .map(|t| t.with_timezone(&Utc) >= started_at)
+                .unwrap_or(false)
+        })
+        .collect();
+
+    if recent_after.is_empty() {
+        return AttemptLookup::NoRecentScores;
+    }
+
+    let on_map: Vec<&OsuLazerScore> = recent_after
+        .into_iter()
+        .filter(|s| s.beatmap_id == beatmap_id)
+        .collect();
+
+    if on_map.is_empty() {
+        return AttemptLookup::NoneOnAssignedMap;
+    }
+
+    let mut last_rejection = String::from("Invalid mods or rate.");
+    let mut valid_scores: Vec<(&OsuLazerScore, f64)> = Vec::new();
+    for s in on_map {
+        // Strict lazer-only check: reject legacy stable scores even if CL mod omitted
+        if s.legacy_score_id.is_some() && !s.has_replay {
+            last_rejection =
+                "Score appears to be from osu!stable — osuPvM is strictly osu!lazer.".into();
+            continue;
+        }
+        let v = validate_lazer_mods(&s.mods, target_rate);
+        if v.valid {
+            valid_scores.push((s, v.rate));
+        } else if let Some(reason) = v.reason {
+            last_rejection = reason;
+        }
+    }
+
+    if valid_scores.is_empty() {
+        return AttemptLookup::Rejected(last_rejection);
+    }
+
+    // Prefer passing scores, then highest accuracy played since match start
+    valid_scores.sort_by(|a, b| {
+        b.0.passed
+            .cmp(&a.0.passed)
+            .then_with(|| b.0.accuracy.total_cmp(&a.0.accuracy))
+    });
+    let (best, played_rate) = valid_scores[0];
+    let acc_pct = (best.accuracy * 10_000.0).round() / 100.0;
+
+    AttemptLookup::Found(ValidAttempt {
+        score_id: best.id,
+        accuracy_pct: acc_pct,
+        played_rate,
+        passed: best.passed,
+        has_replay: best.has_replay,
+    })
+}
+
+fn cached_ongoing_attempt(m: &MatchRow) -> Option<ValidAttempt> {
+    match (m.score_id, m.accuracy) {
+        (Some(score_id), Some(accuracy_pct)) => Some(ValidAttempt {
+            score_id,
+            accuracy_pct,
+            played_rate: m.played_rate.unwrap_or(m.rate),
+            passed: true,
+            has_replay: true,
+        }),
+        _ => None,
+    }
+}
+
+pub fn pick_best_passing_attempt(
+    api_attempt: Option<ValidAttempt>,
+    cached_attempt: Option<ValidAttempt>,
+) -> Option<ValidAttempt> {
+    let api = api_attempt.filter(|a| a.passed);
+    let cached = cached_attempt.filter(|a| a.passed);
+    match (api, cached) {
+        (Some(a), Some(c)) => {
+            if a.accuracy_pct >= c.accuracy_pct {
+                Some(a)
+            } else {
+                Some(c)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
+fn parse_match_started_at(created_at: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(created_at)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now() - chrono::Duration::minutes(10))
+}
+
+/// Settle a match on resign or timeout, checking osu! API v2 (plus any cached best attempt)
+/// so a valid passing run below target accuracy still gets continuous near-miss Elo softening
+/// and replay UR analysis (and a passing run >= target_acc on timeout still gets credited as WIN).
+pub async fn settle_abandon(
+    state: &Arc<AppState>,
+    match_id: i64,
+    fallback_kind: &str, // "RESIGN" | "TIMEOUT"
+) -> Result<SubmissionResult> {
+    let m = {
+        let db = state.db.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+        let m = db
+            .get_match(match_id)?
+            .ok_or_else(|| anyhow!("match {match_id} not found"))?;
+        if m.result != "ONGOING" {
+            let map = db.get_map(m.beatmap_id, m.rate)?;
+            return Ok(SubmissionResult {
+                success: false,
+                message: format!("Match already finished ({})", m.result),
+                match_row: Some(m),
+                map,
+                rating_delta: None,
+                new_rating: None,
+                analysis: None,
+            });
+        }
+        m
+    };
+
+    let cached = cached_ongoing_attempt(&m);
+    let api_attempt = if state.config.oauth_configured() {
+        match tokio::time::timeout(
+            Duration::from_secs(6),
+            state.osu.get_recent_mania_scores(m.user_id),
+        )
+        .await
+        {
+            Ok(Ok(scores)) => {
+                let started_at = parse_match_started_at(&m.created_at);
+                match select_best_valid_attempt(&scores, m.beatmap_id, m.rate, started_at) {
+                    AttemptLookup::Found(attempt) => Some(attempt),
+                    _ => None,
+                }
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    "osu! recent score lookup failed during {fallback_kind} for match {}: {e}",
+                    m.match_id
+                );
+                None
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "osu! recent score lookup timed out during {fallback_kind} for match {}",
+                    m.match_id
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(attempt) = pick_best_passing_attempt(api_attempt, cached) {
+        let result_kind = if attempt.accuracy_pct >= m.target_acc {
+            "WIN"
+        } else {
+            "LOSS"
+        };
+        return settle_match(
+            state,
+            m.match_id,
+            result_kind,
+            Some(attempt.score_id),
+            Some(attempt.accuracy_pct),
+            Some(attempt.played_rate),
+            true,
+            attempt.has_replay,
+        )
+        .await;
+    }
+
+    settle_match(state, m.match_id, fallback_kind, None, None, None, false, false).await
 }
 
 /// Poll osu! API v2 for a matching osu!lazer score set after the match started.
@@ -228,104 +437,99 @@ pub async fn verify_and_submit(
 
     // Real osu! API v2 verification
     let scores = state.osu.get_recent_mania_scores(user_id).await?;
-    let started_at: DateTime<Utc> = DateTime::parse_from_rfc3339(&m.created_at)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now() - chrono::Duration::minutes(10));
+    let started_at = parse_match_started_at(&m.created_at);
 
-    let recent_after: Vec<_> = scores
-        .into_iter()
-        .filter(|s| {
-            DateTime::parse_from_rfc3339(&s.ended_at)
-                .map(|t| t.with_timezone(&Utc) >= started_at)
-                .unwrap_or(false)
-        })
-        .collect();
-
-    if recent_after.is_empty() {
-        return Ok(SubmissionResult {
-            success: false,
-            message: "No new osu!lazer scores found yet. Finish the map in osu!lazer and try again.".into(),
-            match_row: Some(m),
-            map: None,
-            rating_delta: None,
-            new_rating: None,
-            analysis: None,
-        });
-    }
-
-    let on_map: Vec<_> = recent_after
-        .into_iter()
-        .filter(|s| s.beatmap_id == m.beatmap_id)
-        .collect();
-
-    if on_map.is_empty() {
-        return Ok(SubmissionResult {
-            success: false,
-            message: "Found recent scores, but none on the assigned beatmap.".into(),
-            match_row: Some(m),
-            map: None,
-            rating_delta: None,
-            new_rating: None,
-            analysis: None,
-        });
-    }
-
-    let mut last_rejection = String::from("Invalid mods or rate.");
-    let mut valid_scores = Vec::new();
-    for s in on_map {
-        // Strict lazer-only check: reject legacy stable scores even if CL mod omitted
-        if s.legacy_score_id.is_some() && !s.has_replay {
-            last_rejection = "Score appears to be from osu!stable — osuPvM is strictly osu!lazer.".into();
-            continue;
+    let best = match select_best_valid_attempt(&scores, m.beatmap_id, m.rate, started_at) {
+        AttemptLookup::Found(attempt) => attempt,
+        AttemptLookup::NoRecentScores => {
+            return Ok(SubmissionResult {
+                success: false,
+                message: "No new osu!lazer scores found yet. Finish the map in osu!lazer and try again.".into(),
+                match_row: Some(m),
+                map: None,
+                rating_delta: None,
+                new_rating: None,
+                analysis: None,
+            });
         }
-        let v = validate_lazer_mods(&s.mods, m.rate);
-        if v.valid {
-            valid_scores.push((s, v.rate));
-        } else if let Some(reason) = v.reason {
-            last_rejection = reason;
+        AttemptLookup::NoneOnAssignedMap => {
+            return Ok(SubmissionResult {
+                success: false,
+                message: "Found recent scores, but none on the assigned beatmap.".into(),
+                match_row: Some(m),
+                map: None,
+                rating_delta: None,
+                new_rating: None,
+                analysis: None,
+            });
         }
-    }
+        AttemptLookup::Rejected(reason) => {
+            return Ok(SubmissionResult {
+                success: false,
+                message: reason,
+                match_row: Some(m),
+                map: None,
+                rating_delta: None,
+                new_rating: None,
+                analysis: None,
+            });
+        }
+    };
 
-    if valid_scores.is_empty() {
-        return Ok(SubmissionResult {
-            success: false,
-            message: last_rejection,
-            match_row: Some(m),
-            map: None,
-            rating_delta: None,
-            new_rating: None,
-            analysis: None,
-        });
-    }
-
-    // Prefer the highest accuracy valid score played since match start
-    valid_scores.sort_by(|a, b| b.0.accuracy.total_cmp(&a.0.accuracy));
-    let (best, played_rate) = &valid_scores[0];
-    let acc_pct = (best.accuracy * 10_000.0).round() / 100.0;
-
-    if best.passed && acc_pct >= m.target_acc {
+    if best.passed && best.accuracy_pct >= m.target_acc {
         return settle_match(
             state,
             m.match_id,
             "WIN",
-            Some(best.id),
-            Some(acc_pct),
-            Some(*played_rate),
+            Some(best.score_id),
+            Some(best.accuracy_pct),
+            Some(best.played_rate),
             true,
             best.has_replay,
         )
         .await;
     }
 
-    // Found a passing score below threshold — let them retry until they resign or timeout,
-    // OR report exact accuracy so they know how close they were!
+    if !best.passed {
+        return Ok(SubmissionResult {
+            success: false,
+            message: format!(
+                "Found a failed score on this map — pass with {:.2}%+ to win, or resign.",
+                m.target_acc
+            ),
+            match_row: Some(m),
+            map: None,
+            rating_delta: None,
+            new_rating: None,
+            analysis: None,
+        });
+    }
+
+    // Found a passing score below threshold — record best attempt so resign/timeout applies
+    // continuous near-miss Elo softening, while still letting the player retry for >= target_acc.
+    let (updated_match, changed) = {
+        let db = state.db.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+        let changed = db.record_ongoing_attempt(
+            m.match_id,
+            best.score_id,
+            best.accuracy_pct,
+            best.played_rate,
+        )?;
+        let updated = db.get_match(m.match_id)?.unwrap_or(m);
+        (updated, changed)
+    };
+    if changed {
+        state.sync_match(updated_match.match_id).await;
+    }
+    let best_acc = updated_match.accuracy.unwrap_or(best.accuracy_pct);
+
     Ok(SubmissionResult {
         success: false,
         message: format!(
-            "Found a {acc_pct:.2}% lazer score on this map, below the {:.2}% target. Retry or resign!",
-            m.target_acc
+            "Found a {:.2}% lazer score (below the {:.2}% target). Retry for {:.2}%+, or resign to settle with your best {:.2}% attempt!",
+            best.accuracy_pct, updated_match.target_acc, updated_match.target_acc, best_acc
         ),
-        match_row: Some(m),
+        match_row: Some(updated_match),
         map: None,
         rating_delta: None,
         new_rating: None,
@@ -455,7 +659,38 @@ pub fn propagate_map_rates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::osu_api::OsuApiClient;
+    use crate::state::{AppConfig, LeaderboardCache};
     use osupvm_core::db::Db;
+    use osupvm_core::mods::LazerMod;
+    use std::sync::{Mutex, RwLock};
+
+    fn test_state() -> Arc<AppState> {
+        let mut db = Db::open_in_memory().unwrap();
+        db.seed_demo_catalog().unwrap();
+        let config = AppConfig {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            public_url: "http://localhost:8080".into(),
+            db_path: ":memory:".into(),
+            charts_dir: "/tmp".into(),
+            web_dir: "./web".into(),
+            osu_client_id: String::new(),
+            osu_client_secret: String::new(),
+            osu_callback_url: "http://localhost:8080/api/auth/callback".into(),
+            session_secret: "test".into(),
+            admin_token: String::new(),
+            glicko_tau: 0.5,
+            dev_mode: false,
+        };
+        Arc::new(AppState {
+            config,
+            db: Mutex::new(db),
+            cache: RwLock::new(LeaderboardCache::default()),
+            osu: OsuApiClient::new(String::new(), String::new(), String::new()),
+            firestore: None,
+        })
+    }
 
     #[test]
     fn win_shifts_adjacent_rates_and_preserves_seed_monotonicity() {
@@ -481,5 +716,190 @@ mod tests {
         for w in after.windows(2) {
             assert!(w[1].1.rating > w[0].1.rating, "monotonicity violated: {:?}", w);
         }
+    }
+
+    #[test]
+    fn select_best_valid_attempt_prefers_highest_passing_lazer_score() {
+        let started_at = DateTime::parse_from_rfc3339("2026-12-19T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let scores = vec![
+            // Older than match start -> ignored
+            OsuLazerScore {
+                id: 1,
+                beatmap_id: 1840595,
+                accuracy: 0.98,
+                passed: true,
+                has_replay: true,
+                ended_at: "2026-12-19T11:59:00Z".into(),
+                mods: vec![],
+                legacy_score_id: None,
+            },
+            // Disallowed EZ mod -> rejected
+            OsuLazerScore {
+                id: 2,
+                beatmap_id: 1840595,
+                accuracy: 0.97,
+                passed: true,
+                has_replay: true,
+                ended_at: "2026-12-19T12:02:00Z".into(),
+                mods: vec![LazerMod {
+                    acronym: "EZ".into(),
+                    settings: None,
+                }],
+                legacy_score_id: None,
+            },
+            // Failed score with higher acc -> ranked below passing score
+            OsuLazerScore {
+                id: 3,
+                beatmap_id: 1840595,
+                accuracy: 0.96,
+                passed: false,
+                has_replay: false,
+                ended_at: "2026-12-19T12:03:00Z".into(),
+                mods: vec![],
+                legacy_score_id: None,
+            },
+            // Valid passing near-miss 94.42%
+            OsuLazerScore {
+                id: 4,
+                beatmap_id: 1840595,
+                accuracy: 0.9442,
+                passed: true,
+                has_replay: true,
+                ended_at: "2026-12-19T12:04:00Z".into(),
+                mods: vec![],
+                legacy_score_id: None,
+            },
+            // Lower valid passing attempt 92.10%
+            OsuLazerScore {
+                id: 5,
+                beatmap_id: 1840595,
+                accuracy: 0.9210,
+                passed: true,
+                has_replay: true,
+                ended_at: "2026-12-19T12:05:00Z".into(),
+                mods: vec![],
+                legacy_score_id: None,
+            },
+        ];
+
+        let lookup = select_best_valid_attempt(&scores, 1840595, 1.0, started_at);
+        match lookup {
+            AttemptLookup::Found(a) => {
+                assert_eq!(a.score_id, 4);
+                assert!((a.accuracy_pct - 94.42).abs() < 1e-6);
+                assert!(a.passed);
+                assert!(a.has_replay);
+            }
+            other => panic!("expected Found, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pick_best_passing_attempt_merges_api_and_cached() {
+        let cached = ValidAttempt {
+            score_id: 10,
+            accuracy_pct: 94.42,
+            played_rate: 1.0,
+            passed: true,
+            has_replay: true,
+        };
+        let lower_api = ValidAttempt {
+            score_id: 11,
+            accuracy_pct: 93.10,
+            played_rate: 1.0,
+            passed: true,
+            has_replay: true,
+        };
+        let higher_api = ValidAttempt {
+            score_id: 12,
+            accuracy_pct: 95.15,
+            played_rate: 1.0,
+            passed: true,
+            has_replay: false,
+        };
+
+        assert_eq!(
+            pick_best_passing_attempt(Some(lower_api), Some(cached.clone()))
+                .unwrap()
+                .score_id,
+            10
+        );
+        assert_eq!(
+            pick_best_passing_attempt(Some(higher_api), Some(cached))
+                .unwrap()
+                .score_id,
+            12
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_abandon_applies_near_miss_elo_reduction_on_resign() {
+        let state_near = test_state();
+        let state_blank = test_state();
+
+        let (m_near_id, m_blank_id) = {
+            let db1 = state_near.db.lock().unwrap();
+            let map = db1.get_map(1840595, 1.0).unwrap().unwrap();
+            db1.upsert_user(101, "fakebrin", "", "RO", map.rating, 1400.0)
+                .unwrap();
+            let m = db1
+                .create_match(101, 1840595, 1.0, 4, "RANKED", None, 95.0, map.rating)
+                .unwrap();
+            // Simulate a 94.42% passing attempt recorded during the match, plus a worse 91.50% retry that shouldn't overwrite it
+            assert!(db1.record_ongoing_attempt(m.match_id, 555_001, 94.42, 1.0).unwrap());
+            assert!(!db1.record_ongoing_attempt(m.match_id, 555_002, 91.50, 1.0).unwrap());
+
+            let db2 = state_blank.db.lock().unwrap();
+            db2.upsert_user(102, "blankresign", "", "RO", map.rating, 1400.0)
+                .unwrap();
+            let m2 = db2
+                .create_match(102, 1840595, 1.0, 4, "RANKED", None, 95.0, map.rating)
+                .unwrap();
+            (m.match_id, m2.match_id)
+        };
+
+        let res_near = settle_abandon(&state_near, m_near_id, "RESIGN").await.unwrap();
+        let res_blank = settle_abandon(&state_blank, m_blank_id, "RESIGN").await.unwrap();
+
+        let mr_near = res_near.match_row.unwrap();
+        let mr_blank = res_blank.match_row.unwrap();
+        assert_eq!(mr_near.result, "LOSS");
+        assert_eq!(mr_near.score_id, Some(555_001));
+        assert!((mr_near.accuracy.unwrap() - 94.42).abs() < 1e-6);
+
+        assert_eq!(mr_blank.result, "RESIGN");
+        assert_eq!(mr_blank.accuracy, None);
+
+        let delta_near = res_near.rating_delta.unwrap();
+        let delta_blank = res_blank.rating_delta.unwrap();
+        assert!(delta_near < 0.0 && delta_blank < 0.0);
+        // 94.42% near-miss should lose roughly half as much Elo as a blank 0.0 resign
+        assert!(
+            delta_near.abs() < delta_blank.abs() * 0.65,
+            "expected near-miss loss ({delta_near}) to be much smaller than blank resign ({delta_blank})"
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_abandon_credits_win_on_timeout_if_target_met() {
+        let state = test_state();
+        let match_id = {
+            let db = state.db.lock().unwrap();
+            let map = db.get_map(1840595, 1.0).unwrap().unwrap();
+            db.upsert_user(201, "latewin", "", "RO", map.rating, 1400.0)
+                .unwrap();
+            let m = db
+                .create_match(201, 1840595, 1.0, 4, "RANKED", None, 95.0, map.rating)
+                .unwrap();
+            db.record_ongoing_attempt(m.match_id, 777_001, 95.35, 1.0).unwrap();
+            m.match_id
+        };
+
+        let res = settle_abandon(&state, match_id, "TIMEOUT").await.unwrap();
+        let mr = res.match_row.unwrap();
+        assert_eq!(mr.result, "WIN");
+        assert!(res.rating_delta.unwrap() > 0.0);
     }
 }

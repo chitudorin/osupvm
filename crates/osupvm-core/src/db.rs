@@ -742,6 +742,27 @@ impl Db {
         Ok(())
     }
 
+    /// Persist the best valid passing attempt seen so far on an ONGOING match so
+    /// resign/timeout settlement still applies continuous near-miss Elo even if the
+    /// score later scrolls out of osu!'s recent scores window.
+    pub fn record_ongoing_attempt(
+        &self,
+        match_id: i64,
+        score_id: i64,
+        accuracy: f64,
+        played_rate: f64,
+    ) -> Result<bool> {
+        let updated = self.conn.execute(
+            "UPDATE matches
+             SET score_id = ?1, accuracy = ?2, played_rate = ?3
+             WHERE match_id = ?4
+               AND result = 'ONGOING'
+               AND (accuracy IS NULL OR ?2 > accuracy)",
+            params![score_id, accuracy, played_rate, match_id],
+        )?;
+        Ok(updated > 0)
+    }
+
     pub fn get_expired_ongoing_matches(&self, timeout_secs: i64) -> Result<Vec<MatchRow>> {
         let cutoff = (Utc::now() - chrono::Duration::seconds(timeout_secs)).to_rfc3339();
         let mut stmt = self.conn.prepare(
