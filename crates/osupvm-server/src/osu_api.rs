@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use chrono::{DateTime, Duration, Utc};
 use osupvm_core::mods::LazerMod;
 use serde::Deserialize;
@@ -206,32 +206,5 @@ impl OsuApiClient {
             bail!("osu! best scores failed: HTTP {}", res.status());
         }
         Ok(res.json().await?)
-    }
-
-    /// Download an osu!lazer replay `.osr` payload (rate-limited on osu! side — call only from throttled worker!).
-    pub async fn download_replay(&self, score_id: i64) -> Result<Vec<u8>> {
-        let token = self.get_app_token().await?;
-        let url = format!("https://osu.ppy.sh/api/v2/scores/{score_id}/download");
-        let res = self
-            .http
-            .get(url)
-            .bearer_auth(&token)
-            .header("x-api-version", "20240529")
-            .send()
-            .await?;
-        if !res.status().is_success() {
-            return Err(anyhow!("replay download HTTP {}", res.status()));
-        }
-        Ok(res.bytes().await?.to_vec())
-    }
-
-    /// Fetch raw `.osu` chart text (never audio/video) from osu.ppy.sh for replay UR simulation.
-    pub async fn fetch_osu_file(&self, beatmap_id: i64) -> Result<String> {
-        let url = format!("https://osu.ppy.sh/osu/{beatmap_id}");
-        let res = self.http.get(url).send().await?;
-        if !res.status().is_success() {
-            bail!("failed to fetch .osu for {beatmap_id}: HTTP {}", res.status());
-        }
-        Ok(res.text().await?)
     }
 }

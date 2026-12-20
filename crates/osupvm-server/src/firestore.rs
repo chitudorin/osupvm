@@ -6,7 +6,6 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use osupvm_core::db::{Db, HistoryPoint, MapRow, MatchRow, UserLadderRow, UserRow};
-use osupvm_core::replay::ReplayAnalysis;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -54,7 +53,6 @@ pub struct UserSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MatchSnapshot {
     pub match_row: MatchRow,
-    pub analysis: Option<ReplayAnalysis>,
 }
 
 struct MetadataToken {
@@ -294,10 +292,7 @@ impl FirestoreStore {
         let mut matches_restored = 0usize;
         for (_, p) in &match_payloads {
             if let Ok(snap) = serde_json::from_str::<MatchSnapshot>(p) {
-                if db
-                    .restore_match_snapshot(&snap.match_row, snap.analysis.as_ref())
-                    .is_ok()
-                {
+                if db.restore_match_snapshot(&snap.match_row).is_ok() {
                     matches_restored += 1;
                 }
             }
@@ -347,14 +342,9 @@ impl FirestoreStore {
         .await
     }
 
-    pub async fn save_match_snapshot(
-        &self,
-        m: &MatchRow,
-        analysis: Option<&ReplayAnalysis>,
-    ) -> Result<()> {
+    pub async fn save_match_snapshot(&self, m: &MatchRow) -> Result<()> {
         let snap = MatchSnapshot {
             match_row: m.clone(),
-            analysis: analysis.cloned(),
         };
         let payload = serde_json::to_string(&snap)?;
         self.patch_document(
@@ -412,5 +402,64 @@ mod tests {
         let decoded_legacy = decode_shard_payload(&raw_json).unwrap();
         assert_eq!(decoded_legacy.len(), rows.len());
         assert_eq!(decoded_legacy[10].rating, rows[10].rating);
+    }
+
+    #[test]
+    fn legacy_firestore_snapshots_deserialize_without_ur_or_player_skills() {
+        let legacy_match_snap = serde_json::json!({
+            "match_row": {
+                "match_id": 42,
+                "user_id": 100,
+                "beatmap_id": 1840595,
+                "rate": 1.0,
+                "keys": 4,
+                "mode": "RANKED",
+                "skill_focus": null,
+                "target_acc": 95.0,
+                "result": "WIN",
+                "score_id": 999,
+                "accuracy": 96.42,
+                "played_rate": 1.0,
+                "rating_before": 1400.0,
+                "rating_after": 1422.5,
+                "created_at": "2026-12-19T00:00:00Z",
+                "completed_at": "2026-12-19T00:03:00Z",
+                "has_analysis": true
+            },
+            "analysis": { "unstable_rate": 82.4 }
+        });
+        let ms: MatchSnapshot = serde_json::from_value(legacy_match_snap).unwrap();
+        assert_eq!(ms.match_row.match_id, 42);
+        assert_eq!(ms.match_row.result, "WIN");
+
+        let legacy_user_snap = serde_json::json!({
+            "user": {
+                "user_id": 100,
+                "username": "Legacy",
+                "avatar_url": "",
+                "country_code": "RO",
+                "banned": false
+            },
+            "ladder_4k": {
+                "user_id": 100,
+                "username": "Legacy",
+                "avatar_url": "",
+                "country_code": "RO",
+                "keys": 4,
+                "rating": 1422.5,
+                "rd": 110.0,
+                "sigma": 0.06,
+                "wins": 7,
+                "matches_played": 12,
+                "letter_rank": "S",
+                "global_rank": 1,
+                "skills": { "stream": 12.0, "chordstream": -4.0, "jack": 0.0, "tech": 0.0, "ln": 0.0, "stamina": 0.0 }
+            },
+            "ladder_7k": null,
+            "history_4k": [],
+            "history_7k": []
+        });
+        let us: UserSnapshot = serde_json::from_value(legacy_user_snap).unwrap();
+        assert_eq!(us.ladder_4k.unwrap().rating, 1422.5);
     }
 }

@@ -1,5 +1,4 @@
 use crate::glicko2::{letter_rank, GlickoRating, SkillVector, DEFAULT_RD, DEFAULT_SIGMA};
-use crate::replay::ReplayAnalysis;
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -32,7 +31,6 @@ pub struct UserLadderRow {
     pub matches_played: i64,
     pub letter_rank: String,
     pub global_rank: Option<usize>,
-    pub skills: SkillVector,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,7 +79,6 @@ pub struct MatchRow {
     pub rating_after: Option<f64>,
     pub created_at: String,
     pub completed_at: Option<String>,
-    pub has_analysis: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,7 +97,6 @@ pub struct GlobalStats {
     pub total_maps_7k: i64,
     pub total_matches: i64,
     pub matches_24h: i64,
-    pub analyzed_replays: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,23 +252,6 @@ impl Db {
                 timestamp TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_user_history ON user_history(user_id, keys, timestamp);
-
-            CREATE TABLE IF NOT EXISTS replay_analyses (
-                match_id INTEGER PRIMARY KEY,
-                score_id INTEGER,
-                analysis_json TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (match_id) REFERENCES matches(match_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS replay_queue (
-                match_id INTEGER PRIMARY KEY,
-                score_id INTEGER NOT NULL,
-                beatmap_id INTEGER NOT NULL,
-                rate REAL NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                next_retry_at TEXT NOT NULL
-            );
             ",
         )?;
 
@@ -389,7 +368,7 @@ impl Db {
         self.conn
             .query_row(
                 "SELECT u.user_id, u.username, u.avatar_url, u.country_code,
-                        l.keys, l.rating, l.rd, l.sigma, l.wins, l.matches_played, l.skills_json
+                        l.keys, l.rating, l.rd, l.sigma, l.wins, l.matches_played
                  FROM users u
                  JOIN user_ladders l ON u.user_id = l.user_id
                  WHERE u.user_id = ?1 AND l.keys = ?2 AND u.banned = 0",
@@ -397,8 +376,6 @@ impl Db {
                 |r| {
                     let rating: f64 = r.get(5)?;
                     let mp: i64 = r.get(9)?;
-                    let skills_str: String = r.get(10)?;
-                    let skills: SkillVector = serde_json::from_str(&skills_str).unwrap_or_default();
                     Ok(UserLadderRow {
                         user_id: r.get(0)?,
                         username: r.get(1)?,
@@ -412,7 +389,6 @@ impl Db {
                         matches_played: mp,
                         letter_rank: letter_rank(rating, mp, RANKED_USER_THRESHOLD).to_string(),
                         global_rank: None,
-                        skills,
                     })
                 },
             )
@@ -426,18 +402,16 @@ impl Db {
         keys: u8,
         g: GlickoRating,
         won: bool,
-        skills: SkillVector,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let skills_json = serde_json::to_string(&skills)?;
         let win_inc = if won { 1 } else { 0 };
         self.conn.execute(
             "UPDATE user_ladders
              SET rating = ?1, rd = ?2, sigma = ?3,
                  wins = wins + ?4, matches_played = matches_played + 1,
-                 skills_json = ?5, updated_at = ?6
-             WHERE user_id = ?7 AND keys = ?8",
-            params![g.rating, g.rd, g.sigma, win_inc, skills_json, now, user_id, keys],
+                 updated_at = ?5
+             WHERE user_id = ?6 AND keys = ?7",
+            params![g.rating, g.rd, g.sigma, win_inc, now, user_id, keys],
         )?;
         let mp: i64 = self.conn.query_row(
             "SELECT matches_played FROM user_ladders WHERE user_id = ?1 AND keys = ?2",
@@ -669,8 +643,7 @@ impl Db {
             .query_row(
                 "SELECT m.match_id, m.user_id, m.beatmap_id, m.rate, m.keys, m.mode, m.skill_focus,
                         m.target_acc, m.result, m.score_id, m.accuracy, m.played_rate,
-                        m.rating_before, m.rating_after, m.created_at, m.completed_at,
-                        EXISTS(SELECT 1 FROM replay_analyses ra WHERE ra.match_id = m.match_id)
+                        m.rating_before, m.rating_after, m.created_at, m.completed_at
                  FROM matches m
                  WHERE m.user_id = ?1 AND m.result = 'ONGOING'
                  ORDER BY m.match_id DESC LIMIT 1",
@@ -711,8 +684,7 @@ impl Db {
             .query_row(
                 "SELECT m.match_id, m.user_id, m.beatmap_id, m.rate, m.keys, m.mode, m.skill_focus,
                         m.target_acc, m.result, m.score_id, m.accuracy, m.played_rate,
-                        m.rating_before, m.rating_after, m.created_at, m.completed_at,
-                        EXISTS(SELECT 1 FROM replay_analyses ra WHERE ra.match_id = m.match_id)
+                        m.rating_before, m.rating_after, m.created_at, m.completed_at
                  FROM matches m WHERE m.match_id = ?1",
                 params![match_id],
                 row_to_match,
@@ -768,7 +740,7 @@ impl Db {
         let mut stmt = self.conn.prepare(
             "SELECT m.match_id, m.user_id, m.beatmap_id, m.rate, m.keys, m.mode, m.skill_focus,
                     m.target_acc, m.result, m.score_id, m.accuracy, m.played_rate,
-                    m.rating_before, m.rating_after, m.created_at, m.completed_at, 0
+                    m.rating_before, m.rating_after, m.created_at, m.completed_at
              FROM matches m
              WHERE m.result = 'ONGOING' AND m.created_at <= ?1",
         )?;
@@ -783,99 +755,29 @@ impl Db {
             "SELECT m.match_id, m.user_id, m.beatmap_id, m.rate, m.keys, m.mode, m.skill_focus,
                     m.target_acc, m.result, m.score_id, m.accuracy, m.played_rate,
                     m.rating_before, m.rating_after, m.created_at, m.completed_at,
-                    EXISTS(SELECT 1 FROM replay_analyses ra WHERE ra.match_id = m.match_id),
                     mp.beatmap_id, mp.beatmapset_id, mp.rate, mp.keys, mp.artist, mp.title, mp.version, mp.creator,
                     mp.od, mp.bpm, mp.length_sec, mp.ln_ratio, mp.stars, mp.dominant_skill, mp.skills_json,
                     mp.seed_source, mp.rating, mp.rd, mp.sigma, mp.wins, mp.matches_played, mp.seed_rating
              FROM matches m
              JOIN maps mp ON mp.beatmap_id = m.beatmap_id AND ABS(mp.rate - m.rate) < 0.005
-             WHERE m.user_id = ?1
+             WHERE m.user_id = ?1 AND m.mode = 'RANKED' AND m.result != 'ONGOING'
              ORDER BY m.match_id DESC LIMIT ?2",
         )?;
         let rows = stmt
             .query_map(params![user_id, limit], |r| {
                 let m = row_to_match(r)?;
-                let mp = row_to_map_offset(r, 17)?;
+                let mp = row_to_map_offset(r, 16)?;
                 Ok((m, mp))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
-    pub fn save_replay_analysis(
-        &self,
-        match_id: i64,
-        score_id: Option<i64>,
-        analysis: &ReplayAnalysis,
-    ) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
-        let json = serde_json::to_string(analysis)?;
-        self.conn.execute(
-            "INSERT OR REPLACE INTO replay_analyses (match_id, score_id, analysis_json, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![match_id, score_id, json, now],
-        )?;
-        self.conn.execute(
-            "DELETE FROM replay_queue WHERE match_id = ?1",
-            params![match_id],
-        )?;
-        Ok(())
-    }
-
-    pub fn get_replay_analysis(&self, match_id: i64) -> Result<Option<ReplayAnalysis>> {
-        let json_opt: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT analysis_json FROM replay_analyses WHERE match_id = ?1",
-                params![match_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match json_opt {
-            Some(j) => Ok(Some(serde_json::from_str(&j)?)),
-            None => Ok(None),
-        }
-    }
-
-    pub fn enqueue_replay(&self, match_id: i64, score_id: i64, beatmap_id: i64, rate: f64) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
-        self.conn.execute(
-            "INSERT OR IGNORE INTO replay_queue (match_id, score_id, beatmap_id, rate, attempts, next_retry_at)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-            params![match_id, score_id, beatmap_id, rate, now],
-        )?;
-        Ok(())
-    }
-
-    pub fn pop_next_replay_job(&self) -> Result<Option<(i64, i64, i64, f64, i64)>> {
-        let now = Utc::now().to_rfc3339();
-        self.conn
-            .query_row(
-                "SELECT match_id, score_id, beatmap_id, rate, attempts
-                 FROM replay_queue
-                 WHERE next_retry_at <= ?1 AND attempts < 4
-                 ORDER BY next_retry_at ASC LIMIT 1",
-                params![now],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
-    pub fn defer_replay_job(&self, match_id: i64, attempts: i64) -> Result<()> {
-        let backoff = (Utc::now() + chrono::Duration::seconds(30 * (attempts + 1))).to_rfc3339();
-        self.conn.execute(
-            "UPDATE replay_queue SET attempts = ?1, next_retry_at = ?2 WHERE match_id = ?3",
-            params![attempts + 1, backoff, match_id],
-        )?;
-        Ok(())
-    }
-
     pub fn get_user_leaderboard(&self, keys: u8, include_unranked: bool, limit: i64) -> Result<Vec<UserLadderRow>> {
         let min_matches = if include_unranked { 0 } else { RANKED_USER_THRESHOLD };
         let mut stmt = self.conn.prepare(
             "SELECT u.user_id, u.username, u.avatar_url, u.country_code,
-                    l.keys, l.rating, l.rd, l.sigma, l.wins, l.matches_played, l.skills_json
+                    l.keys, l.rating, l.rd, l.sigma, l.wins, l.matches_played
              FROM users u
              JOIN user_ladders l ON u.user_id = l.user_id
              WHERE l.keys = ?1 AND u.banned = 0 AND l.matches_played >= ?2
@@ -885,8 +787,6 @@ impl Db {
             .query_map(params![keys, min_matches, limit], |r| {
                 let rating: f64 = r.get(5)?;
                 let mp: i64 = r.get(9)?;
-                let skills_str: String = r.get(10)?;
-                let skills: SkillVector = serde_json::from_str(&skills_str).unwrap_or_default();
                 Ok(UserLadderRow {
                     user_id: r.get(0)?,
                     username: r.get(1)?,
@@ -900,7 +800,6 @@ impl Db {
                     matches_played: mp,
                     letter_rank: letter_rank(rating, mp, RANKED_USER_THRESHOLD).to_string(),
                     global_rank: None,
-                    skills,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -967,7 +866,6 @@ impl Db {
             params![since_24h],
             |r| r.get(0),
         )?;
-        let analyzed_replays: i64 = self.conn.query_row("SELECT COUNT(*) FROM replay_analyses", [], |r| r.get(0))?;
         Ok(GlobalStats {
             total_users,
             active_24h_users,
@@ -975,7 +873,6 @@ impl Db {
             total_maps_7k,
             total_matches,
             matches_24h,
-            analyzed_replays,
         })
     }
 
@@ -1139,11 +1036,10 @@ impl Db {
         )?;
 
         for l in [ladder_4k, ladder_7k].into_iter().flatten() {
-            let skills_json = serde_json::to_string(&l.skills)?;
             self.conn.execute(
                 "INSERT OR REPLACE INTO user_ladders
                  (user_id, keys, rating, rd, sigma, wins, matches_played, skills_json, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '{}', ?8)",
                 params![
                     l.user_id,
                     l.keys,
@@ -1152,7 +1048,6 @@ impl Db {
                     l.sigma,
                     l.wins,
                     l.matches_played,
-                    skills_json,
                     now
                 ],
             )?;
@@ -1174,11 +1069,7 @@ impl Db {
         Ok(())
     }
 
-    pub fn restore_match_snapshot(
-        &self,
-        m: &MatchRow,
-        analysis: Option<&ReplayAnalysis>,
-    ) -> Result<()> {
+    pub fn restore_match_snapshot(&self, m: &MatchRow) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO matches (
                 match_id, user_id, beatmap_id, rate, keys, mode, skill_focus, target_acc,
@@ -1204,9 +1095,6 @@ impl Db {
                 m.completed_at
             ],
         )?;
-        if let Some(a) = analysis {
-            self.save_replay_analysis(m.match_id, m.score_id, a)?;
-        }
         Ok(())
     }
 
@@ -1322,7 +1210,6 @@ fn row_to_match(r: &rusqlite::Row<'_>) -> rusqlite::Result<MatchRow> {
         rating_after: r.get(13)?,
         created_at: r.get(14)?,
         completed_at: r.get(15)?,
-        has_analysis: r.get::<_, i64>(16)? != 0,
     })
 }
 
@@ -1341,6 +1228,77 @@ mod tests {
         assert_eq!(ladder.rating, 1500.0);
         let cands = db.find_candidate_maps(4, 1200.0, 1800.0, None, &[], false).unwrap();
         assert!(!cands.is_empty());
+    }
+
+    #[test]
+    fn get_user_matches_returns_only_completed_ranked_matches() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.seed_demo_catalog().unwrap();
+        db.upsert_user(555, "RankedOnlyUser", "", "RO", 1420.0, 1280.0).unwrap();
+
+        let m_ranked_done = db
+            .create_match(555, 1840595, 1.0, 4, "RANKED", None, 95.0, 1420.0)
+            .unwrap();
+        db.finish_match(m_ranked_done.match_id, "WIN", Some(1), Some(97.0), Some(1.0), Some(1435.0))
+            .unwrap();
+
+        let m_prac_done = db
+            .create_match(555, 1840595, 1.0, 4, "PRACTICE", Some("Stream"), 98.0, 1435.0)
+            .unwrap();
+        db.finish_match(m_prac_done.match_id, "RESIGN", None, None, None, Some(1435.0))
+            .unwrap();
+
+        let _m_ranked_ongoing = db
+            .create_match(555, 1840595, 1.0, 4, "RANKED", None, 95.0, 1435.0)
+            .unwrap();
+
+        let list = db.get_user_matches(555, 30).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].0.match_id, m_ranked_done.match_id);
+        assert_eq!(list[0].0.mode, "RANKED");
+        assert_eq!(list[0].0.result, "WIN");
+        assert_eq!(list[0].1.beatmap_id, 1840595);
+
+        // Legacy Firestore JSON payloads with removed fields deserialize cleanly
+        let legacy_ladder: UserLadderRow = serde_json::from_value(serde_json::json!({
+            "user_id": 1,
+            "username": "Old",
+            "avatar_url": "",
+            "country_code": "RO",
+            "keys": 4,
+            "rating": 1400.0,
+            "rd": 120.0,
+            "sigma": 0.06,
+            "wins": 5,
+            "matches_played": 10,
+            "letter_rank": "S",
+            "global_rank": 1,
+            "skills": {"stream": 10.0, "chordstream": 0.0, "jack": 0.0, "tech": 0.0, "ln": 0.0, "stamina": 0.0}
+        }))
+        .unwrap();
+        assert_eq!(legacy_ladder.user_id, 1);
+
+        let legacy_match: MatchRow = serde_json::from_value(serde_json::json!({
+            "match_id": 9,
+            "user_id": 1,
+            "beatmap_id": 1840595,
+            "rate": 1.0,
+            "keys": 4,
+            "mode": "RANKED",
+            "skill_focus": null,
+            "target_acc": 95.0,
+            "result": "WIN",
+            "score_id": 123,
+            "accuracy": 96.5,
+            "played_rate": 1.0,
+            "rating_before": 1400.0,
+            "rating_after": 1420.0,
+            "created_at": "2026-12-19T00:00:00Z",
+            "completed_at": "2026-12-19T00:05:00Z",
+            "has_analysis": true
+        }))
+        .unwrap();
+        assert_eq!(legacy_match.match_id, 9);
     }
 
     #[test]

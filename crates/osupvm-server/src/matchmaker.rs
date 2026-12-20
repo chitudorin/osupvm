@@ -32,22 +32,8 @@ pub async fn matchmake(state: &Arc<AppState>, user_id: i64, params: QueueParams)
 
         let excluded = db.recent_mapset_ids(user_id, BLACKLIST_LAST_N_MAPSETS)?;
 
-        // Resolve "Weakest" skill focus automatically from player's skillset vector
+        // Resolve explicit skill focus from player selection (ignoring "All" or empty)
         let resolved_skill: Option<String> = match params.skill_focus.as_deref() {
-            Some(s) if s.eq_ignore_ascii_case("Weakest") => {
-                let pairs = [
-                    ("Stream", ladder.skills.stream),
-                    ("Chordstream", ladder.skills.chordstream),
-                    ("Jack", ladder.skills.jack),
-                    ("Tech", ladder.skills.tech),
-                    ("LN", ladder.skills.ln),
-                    ("Stamina", ladder.skills.stamina),
-                ];
-                pairs
-                    .iter()
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(name, _)| (*name).to_string())
-            }
             Some(s) if !s.is_empty() && !s.eq_ignore_ascii_case("All") => Some(s.to_string()),
             _ => None,
         };
@@ -108,4 +94,113 @@ pub async fn matchmake(state: &Arc<AppState>, user_id: i64, params: QueueParams)
     state.sync_match(match_row.match_id).await;
 
     Ok((match_row, map))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::osu_api::OsuApiClient;
+    use crate::state::{AppConfig, LeaderboardCache};
+    use osupvm_core::db::Db;
+    use osupvm_core::glicko2::target_acc_to_rating_offset;
+    use std::sync::{Mutex, RwLock};
+
+    fn test_state() -> Arc<AppState> {
+        let mut db = Db::open_in_memory().unwrap();
+        db.seed_demo_catalog().unwrap();
+        let config = AppConfig {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            public_url: "http://localhost:8080".into(),
+            db_path: ":memory:".into(),
+            charts_dir: "/tmp".into(),
+            web_dir: "./web".into(),
+            osu_client_id: String::new(),
+            osu_client_secret: String::new(),
+            osu_callback_url: "http://localhost:8080/api/auth/callback".into(),
+            session_secret: "test".into(),
+            admin_token: String::new(),
+            glicko_tau: 0.5,
+            dev_mode: true,
+        };
+        Arc::new(AppState {
+            config,
+            db: Mutex::new(db),
+            cache: RwLock::new(LeaderboardCache::default()),
+            osu: OsuApiClient::new(String::new(), String::new(), String::new()),
+            firestore: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn practice_high_target_acc_picks_lower_rated_map() {
+        let state = test_state();
+        {
+            let db = state.db.lock().unwrap();
+            db.upsert_user(10, "AccTester", "", "RO", 1500.0, 1500.0).unwrap();
+        }
+        let (_m98, map98) = matchmake(
+            &state,
+            10,
+            QueueParams {
+                keys: 4,
+                mode: "PRACTICE".into(),
+                skill_focus: Some("All".into()),
+                target_acc: 98.0,
+                rating_offset: target_acc_to_rating_offset(98.0),
+            },
+        )
+        .await
+        .unwrap();
+
+        let state2 = test_state();
+        {
+            let db = state2.db.lock().unwrap();
+            db.upsert_user(11, "BaseTester", "", "RO", 1500.0, 1500.0).unwrap();
+        }
+        let (_m95, map95) = matchmake(
+            &state2,
+            11,
+            QueueParams {
+                keys: 4,
+                mode: "PRACTICE".into(),
+                skill_focus: Some("All".into()),
+                target_acc: 95.0,
+                rating_offset: target_acc_to_rating_offset(95.0),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            map98.rating < map95.rating - 150.0,
+            "expected 98% practice map ({}) to be significantly lower than 95% ({})",
+            map98.rating,
+            map95.rating
+        );
+    }
+
+    #[tokio::test]
+    async fn practice_explicit_skill_focus_selects_matching_skill() {
+        let state = test_state();
+        {
+            let db = state.db.lock().unwrap();
+            db.upsert_user(20, "JackTester", "", "RO", 1450.0, 1450.0).unwrap();
+        }
+        let (m, map) = matchmake(
+            &state,
+            20,
+            QueueParams {
+                keys: 4,
+                mode: "PRACTICE".into(),
+                skill_focus: Some("Jack".into()),
+                target_acc: 95.0,
+                rating_offset: target_acc_to_rating_offset(95.0),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(m.skill_focus.as_deref(), Some("Jack"));
+        assert_eq!(map.dominant_skill, "Jack");
+    }
 }

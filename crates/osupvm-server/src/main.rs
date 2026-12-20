@@ -13,8 +13,6 @@ use crate::state::{AppConfig, AppState, LeaderboardCache};
 use crate::submission::settle_abandon;
 use axum::Router;
 use osupvm_core::db::Db;
-use osupvm_core::osu_parser::parse_and_analyze_osu;
-use osupvm_core::replay::{analyze_replay_events, parse_osr_events};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::time::{interval, Duration};
@@ -90,37 +88,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Background task 2: Throttled osu!lazer replay downloader & UR analyzer (max ~8/min to respect osu! rate limits)
-    {
-        let st = state.clone();
-        tokio::spawn(async move {
-            let mut tick = interval(Duration::from_secs(8));
-            loop {
-                tick.tick().await;
-                if !st.config.oauth_configured() {
-                    continue;
-                }
-                let job = {
-                    let db = st.db.lock().unwrap();
-                    db.pop_next_replay_job().ok().flatten()
-                };
-                let Some((match_id, score_id, beatmap_id, rate, attempts)) = job else {
-                    continue;
-                };
-                match process_replay_job(&st, match_id, score_id, beatmap_id, rate).await {
-                    Ok(()) => tracing::info!("Analyzed lazer replay {score_id} for match {match_id}"),
-                    Err(e) => {
-                        tracing::warn!("Replay job {score_id} attempt {attempts} failed: {e}");
-                        if let Ok(db) = st.db.lock() {
-                            let _ = db.defer_replay_job(match_id, attempts);
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    // Background task 3: Daily Glicko-2 RD decay (every 24h)
+    // Background task 2: Daily Glicko-2 RD decay (every 24h)
     {
         let st = state.clone();
         tokio::spawn(async move {
@@ -156,36 +124,5 @@ async fn main() -> anyhow::Result<()> {
         config.oauth_configured()
     );
     axum::serve(listener, app).await?;
-    Ok(())
-}
-
-async fn process_replay_job(
-    state: &Arc<AppState>,
-    match_id: i64,
-    score_id: i64,
-    beatmap_id: i64,
-    rate: f64,
-) -> anyhow::Result<()> {
-    // 1. Fetch .osu chart text (~20-50 KB) and parse + analyze replay
-    let chart_path = PathBuf::from(&state.config.charts_dir).join(format!("{beatmap_id}.osu"));
-    let osu_text = if chart_path.exists() {
-        std::fs::read_to_string(&chart_path)?
-    } else {
-        state.osu.fetch_osu_file(beatmap_id).await?
-    };
-
-    // 2. Download .osr replay payload from osu! API v2
-    let osr_bytes = state.osu.download_replay(score_id).await?;
-
-    // 3. Parse chart + replay and run osu!lazer UR/column/LN/section analysis
-    let chart = parse_and_analyze_osu(&osu_text, rate)?;
-    let events = parse_osr_events(&osr_bytes, chart.keys, rate)?;
-    let analysis = analyze_replay_events(&chart, &events, rate);
-
-    {
-        let db = state.db.lock().unwrap();
-        db.save_replay_analysis(match_id, Some(score_id), &analysis)?;
-    }
-    state.sync_match(match_id).await;
     Ok(())
 }

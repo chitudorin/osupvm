@@ -4,12 +4,10 @@ use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use osupvm_core::db::{MapRow, MatchRow};
 use osupvm_core::glicko2::{
-    accuracy_to_outcome, enforce_rate_monotonicity_with_seed, expected_win_prob, update_rating,
-    update_skill_profile, GlickoRating, MatchOutcome, RATING_FLOOR,
+    accuracy_to_outcome, enforce_rate_monotonicity_with_seed, update_rating, GlickoRating,
+    MatchOutcome, RATING_FLOOR,
 };
 use osupvm_core::mods::validate_lazer_mods;
-use osupvm_core::osu_parser::parse_and_analyze_osu;
-use osupvm_core::replay::{simulate_demo_analysis, ReplayAnalysis};
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,10 +20,9 @@ pub struct SubmissionResult {
     pub map: Option<MapRow>,
     pub rating_delta: Option<f64>,
     pub new_rating: Option<f64>,
-    pub analysis: Option<ReplayAnalysis>,
 }
 
-/// Apply Glicko-2+ continuous accuracy update, skillset vector update, and monotonic rate propagation.
+/// Apply Glicko-2+ continuous accuracy update and monotonic rate propagation.
 pub async fn settle_match(
     state: &Arc<AppState>,
     match_id: i64,
@@ -34,7 +31,6 @@ pub async fn settle_match(
     accuracy_pct: Option<f64>,
     played_rate: Option<f64>,
     passed: bool,
-    has_replay: bool,
 ) -> Result<SubmissionResult> {
     let (user_id, beatmap_id, finished_match, updated_map, rating_delta, new_rating, target_acc) = {
         let db = state.db.lock().map_err(|_| anyhow!("db lock poisoned"))?;
@@ -50,7 +46,6 @@ pub async fn settle_match(
                 map,
                 rating_delta: None,
                 new_rating: None,
-                analysis: None,
             });
         }
 
@@ -82,9 +77,6 @@ pub async fn settle_match(
                 None => 0.0, // resign or timeout
             };
 
-            let skill_bonus = (ladder.skills.dot(&map.skills) * 0.25).clamp(-60.0, 60.0);
-            let expected = expected_win_prob(user_g, map_g, skill_bonus);
-
             let updated_user = update_rating(
                 user_g,
                 &[MatchOutcome {
@@ -93,15 +85,8 @@ pub async fn settle_match(
                 }],
                 state.config.glicko_tau,
             );
-            let updated_skills = update_skill_profile(
-                ladder.skills,
-                map.skills,
-                continuous_score,
-                expected,
-                45.0,
-            );
 
-            db.update_user_ladder(m.user_id, m.keys, updated_user, is_win, updated_skills)?;
+            db.update_user_ladder(m.user_id, m.keys, updated_user, is_win)?;
 
             // Update played rate, one-sided siblings, damped whole-beatmap shift, and seed-aware monotonicity
             let all_rates = db.get_map_rates(m.beatmap_id)?;
@@ -130,12 +115,6 @@ pub async fn settle_match(
             new_rating,
         )?;
 
-        if let Some(sid) = score_id {
-            if has_replay {
-                let _ = db.enqueue_replay(m.match_id, sid, m.beatmap_id, played_rate.unwrap_or(m.rate));
-            }
-        }
-
         let finished_match = db.get_match(m.match_id)?;
         let updated_map = db.get_map(m.beatmap_id, m.rate)?;
         (m.user_id, m.beatmap_id, finished_match, updated_map, rating_delta, new_rating, m.target_acc)
@@ -163,7 +142,6 @@ pub async fn settle_match(
         map: updated_map,
         rating_delta,
         new_rating,
-        analysis: None,
     })
 }
 
@@ -173,7 +151,6 @@ pub struct ValidAttempt {
     pub accuracy_pct: f64,
     pub played_rate: f64,
     pub passed: bool,
-    pub has_replay: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -247,7 +224,6 @@ pub fn select_best_valid_attempt(
         accuracy_pct: acc_pct,
         played_rate,
         passed: best.passed,
-        has_replay: best.has_replay,
     })
 }
 
@@ -258,7 +234,6 @@ fn cached_ongoing_attempt(m: &MatchRow) -> Option<ValidAttempt> {
             accuracy_pct,
             played_rate: m.played_rate.unwrap_or(m.rate),
             passed: true,
-            has_replay: true,
         }),
         _ => None,
     }
@@ -292,7 +267,7 @@ fn parse_match_started_at(created_at: &str) -> DateTime<Utc> {
 
 /// Settle a match on resign or timeout, checking osu! API v2 (plus any cached best attempt)
 /// so a valid passing run below target accuracy still gets continuous near-miss Elo softening
-/// and replay UR analysis (and a passing run >= target_acc on timeout still gets credited as WIN).
+/// (and a passing run >= target_acc on timeout still gets credited as WIN).
 pub async fn settle_abandon(
     state: &Arc<AppState>,
     match_id: i64,
@@ -312,7 +287,6 @@ pub async fn settle_abandon(
                 map,
                 rating_delta: None,
                 new_rating: None,
-                analysis: None,
             });
         }
         m
@@ -366,12 +340,11 @@ pub async fn settle_abandon(
             Some(attempt.accuracy_pct),
             Some(attempt.played_rate),
             true,
-            attempt.has_replay,
         )
         .await;
     }
 
-    settle_match(state, m.match_id, fallback_kind, None, None, None, false, false).await
+    settle_match(state, m.match_id, fallback_kind, None, None, None, false).await
 }
 
 /// Poll osu! API v2 for a matching osu!lazer score set after the match started.
@@ -393,7 +366,6 @@ pub async fn verify_and_submit(
             map: None,
             rating_delta: None,
             new_rating: None,
-            analysis: None,
         });
     };
 
@@ -406,7 +378,7 @@ pub async fn verify_and_submit(
         } else {
             "LOSS"
         };
-        let mut res = settle_match(
+        return settle_match(
             state,
             m.match_id,
             outcome,
@@ -414,25 +386,8 @@ pub async fn verify_and_submit(
             Some(acc),
             Some(m.rate),
             passed,
-            false,
         )
-        .await?;
-        // Generate instant demo UR + per-column + section diagnosis so the UI can be inspected live
-        if let Some(ref map) = res.map {
-            let synthetic_osu = build_synthetic_osu(map);
-            if let Ok(chart) = parse_and_analyze_osu(&synthetic_osu, 1.0) {
-                let diag = simulate_demo_analysis(&chart, acc, (m.match_id as u64) * 31 + 7);
-                if let Ok(db) = state.db.lock() {
-                    let _ = db.save_replay_analysis(m.match_id, Some(900_000_000 + m.match_id), &diag);
-                }
-                state.sync_match(m.match_id).await;
-                res.analysis = Some(diag);
-                if let Some(ref mut mr) = res.match_row {
-                    mr.has_analysis = true;
-                }
-            }
-        }
-        return Ok(res);
+        .await;
     }
 
     // Real osu! API v2 verification
@@ -449,7 +404,6 @@ pub async fn verify_and_submit(
                 map: None,
                 rating_delta: None,
                 new_rating: None,
-                analysis: None,
             });
         }
         AttemptLookup::NoneOnAssignedMap => {
@@ -460,7 +414,6 @@ pub async fn verify_and_submit(
                 map: None,
                 rating_delta: None,
                 new_rating: None,
-                analysis: None,
             });
         }
         AttemptLookup::Rejected(reason) => {
@@ -471,7 +424,6 @@ pub async fn verify_and_submit(
                 map: None,
                 rating_delta: None,
                 new_rating: None,
-                analysis: None,
             });
         }
     };
@@ -485,7 +437,6 @@ pub async fn verify_and_submit(
             Some(best.accuracy_pct),
             Some(best.played_rate),
             true,
-            best.has_replay,
         )
         .await;
     }
@@ -501,7 +452,6 @@ pub async fn verify_and_submit(
             map: None,
             rating_delta: None,
             new_rating: None,
-            analysis: None,
         });
     }
 
@@ -533,41 +483,7 @@ pub async fn verify_and_submit(
         map: None,
         rating_delta: None,
         new_rating: None,
-        analysis: None,
     })
-}
-
-fn build_synthetic_osu(map: &MapRow) -> String {
-    let mut s = format!(
-        "osu file format v14\n[General]\nMode: 3\n[Metadata]\nTitle:{}\nArtist:{}\nCreator:{}\nVersion:{}\n[Difficulty]\nCircleSize:{}\nOverallDifficulty:{}\n[TimingPoints]\n0,{:.2},4,1,0,100,1,0\n[HitObjects]\n",
-        map.title,
-        map.artist,
-        map.creator,
-        map.version,
-        map.keys,
-        map.od,
-        60_000.0 / map.bpm.max(60.0)
-    );
-    let keys = map.keys as usize;
-    let total_notes = ((map.length_sec.min(120.0)) * (map.stars * 2.2)).clamp(120.0, 900.0) as usize;
-    let step_ms = ((map.length_sec.min(120.0) * 1000.0) / total_notes as f64).max(65.0);
-    for i in 0..total_notes {
-        let col = if map.dominant_skill == "Jack" && i % 3 == 0 {
-            (i / 3) % keys
-        } else {
-            (i * 3 + (i / 8)) % keys
-        };
-        let x = ((col as f64 + 0.5) * 512.0 / keys as f64).round() as i32;
-        let t = (1000.0 + i as f64 * step_ms).round() as i64;
-        let is_ln = ((i % 100) as f64 / 100.0) < map.ln_ratio;
-        if is_ln {
-            let end_t = t + 240;
-            s.push_str(&format!("{x},192,{t},128,0,{end_t}:0:0:0:0:\n"));
-        } else {
-            s.push_str(&format!("{x},192,{t},1,0,0:0:0:0:\n"));
-        }
-    }
-    s
 }
 
 pub fn propagate_map_rates(
@@ -790,7 +706,6 @@ mod tests {
                 assert_eq!(a.score_id, 4);
                 assert!((a.accuracy_pct - 94.42).abs() < 1e-6);
                 assert!(a.passed);
-                assert!(a.has_replay);
             }
             other => panic!("expected Found, got {other:?}"),
         }
@@ -803,21 +718,18 @@ mod tests {
             accuracy_pct: 94.42,
             played_rate: 1.0,
             passed: true,
-            has_replay: true,
         };
         let lower_api = ValidAttempt {
             score_id: 11,
             accuracy_pct: 93.10,
             played_rate: 1.0,
             passed: true,
-            has_replay: true,
         };
         let higher_api = ValidAttempt {
             score_id: 12,
             accuracy_pct: 95.15,
             played_rate: 1.0,
             passed: true,
-            has_replay: false,
         };
 
         assert_eq!(

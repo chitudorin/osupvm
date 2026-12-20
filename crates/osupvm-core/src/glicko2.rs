@@ -97,13 +97,6 @@ impl SkillVector {
             .unwrap_or("Hybrid")
     }
 
-    /// Dot product between player skill offsets and normalized map skill weights.
-    pub fn dot(&self, other: &Self) -> f64 {
-        let a = self.as_array();
-        let b = other.as_array();
-        a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
-    }
-
     pub fn rounded_4dp(&self) -> Self {
         let r = |v: f64| (v * 10_000.0).round() / 10_000.0;
         Self {
@@ -133,13 +126,21 @@ fn expected_score(mu: f64, mu_j: f64, phi_j: f64) -> f64 {
     1.0 / (1.0 + (-g(phi_j) * (mu - mu_j)).exp())
 }
 
-/// Expected win probability between a player and a map (optionally including skillset offset).
-pub fn expected_win_prob(player: GlickoRating, map: GlickoRating, skill_bonus: f64) -> f64 {
+/// Expected win probability between a player and a map.
+pub fn expected_win_prob(player: GlickoRating, map: GlickoRating) -> f64 {
     expected_score(
-        to_mu(player.rating + skill_bonus),
+        to_mu(player.rating),
         to_mu(map.rating),
         to_phi(map.rd),
     )
+}
+
+/// Infer the practice rating offset from target accuracy using a log error-budget ratio
+/// anchored at 95.0% -> 0 Elo (e.g. 98.0% -> ~-302, 99.0% -> ~-531, 92.0% -> ~+155).
+pub fn target_acc_to_rating_offset(target_acc: f64) -> f64 {
+    let acc = target_acc.clamp(90.0, 99.5);
+    let err = (100.0 - acc).max(0.5);
+    (330.0 * (err / 5.0).ln()).clamp(-600.0, 300.0)
 }
 
 /// Convert a continuous accuracy result into a Glicko-2 outcome score in [0.0, 1.0].
@@ -251,24 +252,6 @@ pub fn update_rating(current: GlickoRating, outcomes: &[MatchOutcome], tau: f64)
         rd: (phi_prime * SCALE).clamp(30.0, MAX_RD),
         sigma: sigma_prime,
     }
-}
-
-/// Update player per-skillset rating offsets (bounded within [-250, +250]) from match surprise.
-pub fn update_skill_profile(
-    current: SkillVector,
-    map_skills: SkillVector,
-    actual_outcome: f64,
-    expected_outcome: f64,
-    learning_rate: f64,
-) -> SkillVector {
-    let weights = map_skills.normalized().as_array();
-    let residual = (actual_outcome - expected_outcome).clamp(-1.0, 1.0);
-    let mut next = current.as_array();
-    for i in 0..6 {
-        // Mild mean-reversion keeps offsets zero-centered over time
-        next[i] = (next[i] * 0.985 + learning_rate * residual * weights[i]).clamp(-250.0, 250.0);
-    }
-    SkillVector::from_array(next)
 }
 
 /// Enforce monotonic ratings across sorted rates of the same beatmap using isotonic-like smoothing
@@ -666,5 +649,21 @@ mod tests {
         let (r6, rd6) = infer_player_rating_from_plays(&plays, pp_base);
         assert!(r6 > pp_base + 150.0, "expected inferred rating above pp fallback: {r6} vs {pp_base}");
         assert!(rd6 < rd0 && rd6 >= 115.0);
+    }
+
+    #[test]
+    fn target_acc_offset_curve_anchors_and_scales() {
+        assert!((target_acc_to_rating_offset(95.0) - 0.0).abs() < 1e-6);
+        assert!((target_acc_to_rating_offset(98.0) - (-302.4)).abs() < 1.0);
+        assert!((target_acc_to_rating_offset(99.0) - (-531.1)).abs() < 1.0);
+        assert!((target_acc_to_rating_offset(92.0) - 155.1).abs() < 1.0);
+
+        let mut prev = target_acc_to_rating_offset(90.0);
+        for step in 1..=19 {
+            let acc = 90.0 + step as f64 * 0.5;
+            let cur = target_acc_to_rating_offset(acc);
+            assert!(cur < prev, "expected monotonic decrease at {acc}%: {cur} >= {prev}");
+            prev = cur;
+        }
     }
 }

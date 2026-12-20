@@ -3,12 +3,11 @@ name = "osupvm-core"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Core Glicko-2+ rating engine, 4K/7K chart analyzer, osu!lazer replay UR simulator, and SQLite store for osuPvM"
+description = "Core Glicko-2+ rating engine, 4K/7K chart analyzer, and SQLite store for osuPvM"
 
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
-lzma-rs = "0.3"
 rosu-pp = "4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

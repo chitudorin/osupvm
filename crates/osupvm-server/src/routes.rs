@@ -13,8 +13,8 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use osupvm_core::db::{MapImportItem, MapRow};
 use osupvm_core::glicko2::{
-    expected_win_prob, infer_player_rating_from_plays, pp_to_initial_rating_for_keys, GlickoRating,
-    RATING_FLOOR,
+    expected_win_prob, infer_player_rating_from_plays, pp_to_initial_rating_for_keys,
+    target_acc_to_rating_offset, GlickoRating, RATING_FLOOR,
 };
 use osupvm_core::mods::extract_rate;
 use rand::Rng;
@@ -36,7 +36,6 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/match/practice", post(post_practice))
         .route("/match/submit", post(post_submit))
         .route("/match/resign", post(post_resign))
-        .route("/matches/:id/analysis", get(get_match_analysis))
         .route("/users/:id", get(get_user_profile))
         .route("/leaderboard/users", get(get_user_leaderboard))
         .route("/leaderboard/maps", get(get_map_leaderboard))
@@ -337,7 +336,6 @@ async fn get_ongoing_match(headers: HeaderMap, State(state): State<Arc<AppState>
                 rd: mp.rd,
                 sigma: mp.sigma,
             },
-            (l.skills.dot(&mp.skills) * 0.25).clamp(-60.0, 60.0),
         ),
         _ => 0.5,
     };
@@ -394,7 +392,6 @@ struct PracticeReq {
     keys: u8,
     skill: Option<String>,
     target_acc: Option<f64>,
-    rating_offset: Option<f64>,
 }
 
 async fn post_practice(
@@ -409,7 +406,7 @@ async fn post_practice(
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "keys must be 4 or 7" }))).into_response();
     }
     let target_acc = body.target_acc.unwrap_or(95.0).clamp(90.0, 99.5);
-    let rating_offset = body.rating_offset.unwrap_or(0.0).clamp(-350.0, 350.0);
+    let rating_offset = target_acc_to_rating_offset(target_acc);
     match matchmake(
         &state,
         uid,
@@ -467,28 +464,6 @@ async fn post_resign(headers: HeaderMap, State(state): State<Arc<AppState>>) -> 
     };
     match settle_abandon(&state, m.match_id, "RESIGN").await {
         Ok(res) => Json(res).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
-    }
-}
-
-async fn get_match_analysis(Path(match_id): Path<i64>, State(state): State<Arc<AppState>>) -> Response {
-    let db = state.db.lock().unwrap();
-    match db.get_replay_analysis(match_id) {
-        Ok(Some(analysis)) => Json(json!({ "status": "ready", "analysis": analysis })).into_response(),
-        Ok(None) => {
-            let queued = db
-                .get_match(match_id)
-                .ok()
-                .flatten()
-                .filter(|m| m.result != "ONGOING")
-                .and_then(|m| m.score_id)
-                .is_some();
-            Json(json!({
-                "status": if queued { "queued" } else { "unavailable" },
-                "analysis": Value::Null,
-            }))
-            .into_response()
-        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
 }

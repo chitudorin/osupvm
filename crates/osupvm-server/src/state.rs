@@ -155,13 +155,12 @@ impl AppState {
 
     pub async fn sync_match(self: &Arc<Self>, match_id: i64) {
         let Some(fs) = self.firestore.clone() else { return };
-        let pair = {
+        let m = {
             let Ok(db) = self.db.lock() else { return };
             let Some(m) = db.get_match(match_id).ok().flatten() else { return };
-            let a = db.get_replay_analysis(match_id).ok().flatten();
-            (m, a)
+            m
         };
-        if let Err(e) = fs.save_match_snapshot(&pair.0, pair.1.as_ref()).await {
+        if let Err(e) = fs.save_match_snapshot(&m).await {
             tracing::warn!("Firestore sync_match({match_id}) failed: {e}");
         }
     }
