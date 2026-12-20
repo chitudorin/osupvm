@@ -74,14 +74,13 @@ export function queueRanked(keys) {
   });
 }
 
-export function queuePractice({ keys, skill, target_acc, rating_offset }) {
+export function queuePractice({ keys, skill, target_acc }) {
   return request('/api/match/practice', {
     method: 'POST',
     body: {
       keys: Number(keys),
       skill,
       target_acc: Number(target_acc),
-      rating_offset: Number(rating_offset),
     },
   });
 }
@@ -97,10 +96,6 @@ export function resignMatch() {
   return request('/api/match/resign', {
     method: 'POST',
   });
-}
-
-export function getMatchAnalysis(matchId) {
-  return request(`/api/matches/${encodeURIComponent(matchId)}/analysis`);
 }
 
 export function getUserProfile(userId, keys = 4) {

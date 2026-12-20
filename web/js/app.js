@@ -1,12 +1,5 @@
 import * as api from './api.js';
-import {
-  SKILL_DEFS,
-  findWeakestSkill,
-  renderColumnBreakdown,
-  renderHitErrorHistogram,
-  renderRatingHistoryChart,
-  renderSkillOffsets,
-} from './charts.js';
+import { SKILL_DEFS, renderRatingHistoryChart } from './charts.js';
 
 // ============================================================================
 // Global Application State
@@ -29,17 +22,16 @@ const state = {
 
   // Active match & post-match
   ongoing: null, // { match, map, remaining_sec, expected_win_prob }
-  lastResult: null, // { match_row, map, rating_delta, new_rating, analysis, analysisStatus, mode }
+  lastResult: null, // { match_row, map, rating_delta, new_rating, message }
   autoPollEnabled: false,
   resignArmed: false,
   demoSimAcc: 96.2,
   demoSimPassed: true,
 
-  // Practice controls
+  // Practice controls (offset is inferred server-side from target_acc)
   practice: {
-    skill: 'Weakest',
+    skill: 'All',
     target_acc: 95.0,
-    rating_offset: 0,
   },
 
   // Leaderboards view
@@ -57,16 +49,10 @@ const state = {
 
   // Profile view
   profileData: null,
-  profileLoading: false,
-
-  // Active drawer
-  drawerMatchId: null,
 };
 
 let timerInterval = null;
 let autoPollInterval = null;
-let analysisPollInterval = null;
-let drawerPollInterval = null;
 let mapsSearchTimer = null;
 
 // ============================================================================
@@ -81,16 +67,18 @@ function esc(val) {
     .replaceAll("'", '&#39;');
 }
 
-function rankClass(rank) {
+function rankClass(rank, block = false) {
   const r = String(rank || 'Z')
     .replaceAll('+', 'plus')
     .replaceAll('-', 'minus');
-  return `rank-badge rank-${r}`;
+  return `${block ? 'rank-block' : 'rank-badge'} rank-${r}`;
 }
 
-function renderRankBadge(rank, large = false) {
+function renderRankBadge(rank, block = false) {
   const r = rank || 'Z';
-  return `<span class="${rankClass(r)}${large ? ' rank-lg' : ''}" title="${r === 'Z' ? 'Unranked (provisional)' : `Rank ${r}`}">${esc(r)}</span>`;
+  const label = r === 'Z' ? '?' : r;
+  const title = r === 'Z' ? 'Unranked (provisional)' : `Rank ${r}`;
+  return `<span class="${rankClass(r, block)}" title="${esc(title)}">${esc(block ? label : r)}</span>`;
 }
 
 function renderAvatar(user, size = 'sm') {
@@ -101,6 +89,19 @@ function renderAvatar(user, size = 'sm') {
     return `<span class="${cls}"><img src="${esc(user.avatar_url)}" alt="${esc(name)}" loading="lazy" /></span>`;
   }
   return `<span class="${cls}">${esc(initials)}</span>`;
+}
+
+function renderMapThumb(map, className = 'entity-thumb') {
+  const setId = map && map.beatmapset_id ? Number(map.beatmapset_id) : 0;
+  const label = map && map.keys ? `${map.keys}K` : '♪';
+  if (!setId) {
+    return `<span class="${className}">${esc(label)}</span>`;
+  }
+  const url = `https://assets.ppy.sh/beatmaps/${setId}/covers/list.jpg`;
+  if (className === 'match-cover') {
+    return `<img src="${url}" alt="" class="match-cover" loading="lazy" onerror="this.style.display='none'" />`;
+  }
+  return `<span class="${className}"><img src="${url}" alt="" loading="lazy" onerror="this.parentElement.textContent='${esc(label)}'" /></span>`;
 }
 
 function fmtDuration(sec) {
@@ -158,13 +159,14 @@ function keyTag(keys) {
 function showToast(message, type = 'info') {
   const region = document.getElementById('toast-region');
   if (!region) return;
+  while (region.children.length >= 2) {
+    region.firstElementChild.remove();
+  }
   const el = document.createElement('div');
   el.className = `toast is-${type}`;
   el.textContent = message;
   region.appendChild(el);
-  setTimeout(() => {
-    el.remove();
-  }, 4200);
+  setTimeout(() => el.remove(), 3200);
 }
 
 function setBanner(message, type = 'error') {
@@ -195,20 +197,6 @@ function clearMatchIntervals() {
   }
 }
 
-function clearAnalysisPoll() {
-  if (analysisPollInterval) {
-    clearInterval(analysisPollInterval);
-    analysisPollInterval = null;
-  }
-}
-
-function clearDrawerPoll() {
-  if (drawerPollInterval) {
-    clearInterval(drawerPollInterval);
-    drawerPollInterval = null;
-  }
-}
-
 // ============================================================================
 // Routing & Global Controls
 // ============================================================================
@@ -234,7 +222,6 @@ async function handleRouteChange() {
   state.route = route;
   state.profileUserId = profileUserId;
 
-  clearAnalysisPoll();
   if (route !== 'play') {
     clearMatchIntervals();
   }
@@ -282,11 +269,11 @@ function renderHeaderAuth() {
     host.innerHTML = `
       <a href="#profile/${state.user.user_id}" class="auth-user-btn" title="View your profile">
         ${renderAvatar(state.user, 'sm')}
-        <span>${esc(state.user.username)}</span>
+        <span class="auth-username">${esc(state.user.username)}</span>
         ${renderRankBadge(rank)}
         <span class="mono text-xs muted">${rating}</span>
       </a>
-      <button type="button" class="btn btn-ghost btn-sm" id="btn-logout">Logout</button>
+      <button type="button" class="header-auth-link" id="btn-logout">Logout</button>
     `;
     const btn = document.getElementById('btn-logout');
     if (btn) btn.addEventListener('click', handleLogout);
@@ -295,11 +282,11 @@ function renderHeaderAuth() {
 
   const oauthHref = state.oauthConfigured ? '/api/auth/osu' : '#play';
   const demoBtn = state.devMode
-    ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-header-demo">Demo Login</button>`
+    ? `<button type="button" class="header-auth-link" id="btn-header-demo">Demo Login</button>`
     : '';
   host.innerHTML = `
     ${demoBtn}
-    <a href="${oauthHref}" class="btn btn-primary btn-sm" id="btn-header-osu">Login with osu!</a>
+    <a href="${oauthHref}" class="header-auth-link" id="btn-header-osu">Login</a>
   `;
 
   const headerDemo = document.getElementById('btn-header-demo');
@@ -394,7 +381,6 @@ async function handleDemoLogin(username) {
 async function handleLogout() {
   try {
     clearMatchIntervals();
-    clearAnalysisPoll();
     await api.logout();
     state.loggedIn = false;
     state.user = null;
@@ -422,7 +408,6 @@ async function handleQueueRanked() {
       remaining_sec: Number(res.remaining_sec ?? 600),
       expected_win_prob: null,
     };
-    // Fetch ongoing immediately to get server-computed expected_win_prob
     await refreshOngoingMatch();
     showToast(`Ranked ${state.keys}K match started — 10:00 on the clock.`, 'success');
     renderPlayView();
@@ -439,7 +424,6 @@ async function handleQueuePractice(customParams = null) {
       keys: state.keys,
       skill: state.practice.skill,
       target_acc: state.practice.target_acc,
-      rating_offset: state.practice.rating_offset,
     };
     const res = await api.queuePractice(params);
     state.ongoing = {
@@ -478,15 +462,12 @@ async function handleSubmitScore(payload = {}, silent = false) {
     state.resignArmed = false;
 
     const matchRow = res.match_row;
-    const analysis = res.analysis || null;
     state.lastResult = {
       match_row: matchRow,
       map: res.map || (state.ongoing && state.ongoing.map) || null,
       rating_delta: res.rating_delta,
       new_rating: res.new_rating,
       message: res.message,
-      analysis,
-      analysisStatus: analysis ? 'ready' : matchRow && matchRow.score_id ? 'queued' : 'unavailable',
     };
 
     state.ongoing = null;
@@ -498,11 +479,6 @@ async function handleSubmitScore(payload = {}, silent = false) {
       outcome === 'WIN' ? 'success' : 'info'
     );
     renderPlayView();
-
-    // If real replay analysis is queued in background, poll gently
-    if (state.lastResult.analysisStatus === 'queued' && matchRow) {
-      startPostMatchAnalysisPoll(matchRow.match_id);
-    }
     return true;
   } catch (err) {
     if (!silent) showToast(err.message, 'error');
@@ -527,57 +503,23 @@ async function handleResign() {
     state.resignArmed = false;
     const res = await api.resignMatch();
     const matchRow = res.match_row;
-    const analysis = res.analysis || null;
     state.lastResult = {
       match_row: matchRow,
       map: res.map || (state.ongoing && state.ongoing.map) || null,
       rating_delta: res.rating_delta,
       new_rating: res.new_rating,
       message: res.message || 'Match resigned.',
-      analysis,
-      analysisStatus: analysis ? 'ready' : matchRow && matchRow.score_id ? 'queued' : 'unavailable',
     };
     state.ongoing = null;
     await refreshSession();
     const outcome = matchRow ? matchRow.result : 'RESIGN';
     showToast(res.message || 'Match resigned.', outcome === 'WIN' ? 'success' : 'info');
     renderPlayView();
-
-    if (state.lastResult.analysisStatus === 'queued' && matchRow) {
-      startPostMatchAnalysisPoll(matchRow.match_id);
-    }
   } catch (err) {
     state.resignArmed = false;
     showToast(err.message, 'error');
     renderPlayView();
   }
-}
-
-function startPostMatchAnalysisPoll(matchId) {
-  clearAnalysisPoll();
-  let attempts = 0;
-  analysisPollInterval = setInterval(async () => {
-    attempts += 1;
-    if (attempts > 25 || !state.lastResult || !state.lastResult.match_row || state.lastResult.match_row.match_id !== matchId) {
-      clearAnalysisPoll();
-      return;
-    }
-    try {
-      const res = await api.getMatchAnalysis(matchId);
-      if (res.status === 'ready' && res.analysis) {
-        state.lastResult.analysis = res.analysis;
-        state.lastResult.analysisStatus = 'ready';
-        clearAnalysisPoll();
-        if (state.route === 'play') renderPlayView();
-      } else if (res.status === 'unavailable') {
-        state.lastResult.analysisStatus = 'unavailable';
-        clearAnalysisPoll();
-        if (state.route === 'play') renderPlayView();
-      }
-    } catch {
-      // keep polling quietly
-    }
-  }, 4000);
 }
 
 // ============================================================================
@@ -610,7 +552,7 @@ async function loadAndRenderRoute() {
 }
 
 // ============================================================================
-// VIEW 1: PLAY (Logged Out / Lobby / Active Match / Post-Match UR Diagnosis)
+// VIEW 1: PLAY (QuaverPvM Home / Lobby / Active Match / Post-Match)
 // ============================================================================
 function renderPlayView() {
   clearMatchIntervals();
@@ -643,18 +585,14 @@ function renderPlayLoggedOut(main) {
     total_maps_7k: 0,
     total_matches: 0,
     matches_24h: 0,
-    analyzed_replays: 0,
   };
 
   const demoSection = state.devMode
     ? `
       <div class="demo-login-box">
-        <div class="eyebrow c-amber">Local Dev Mode · Instant Sandbox</div>
-        <p class="text-sm muted" style="margin: 6px 0 0;">
-          Sign in with any username to test Ranked &amp; Practice queues, Glicko-2+ updates, and simulated Replay UR diagnosis.
-        </p>
+        <div class="light-font">Local dev sandbox — sign in with any username</div>
         <form class="demo-form" id="demo-login-form">
-          <input type="text" id="demo-username-input" class="input" placeholder="Username (e.g. LazerPlayer)" value="LazerPlayer" maxlength="24" required />
+          <input type="text" id="demo-username-input" class="input" placeholder="Username" value="LazerPlayer" maxlength="24" required />
           <button type="submit" class="btn btn-secondary">Demo Login</button>
         </form>
       </div>
@@ -662,98 +600,52 @@ function renderPlayLoggedOut(main) {
     : '';
 
   main.innerHTML = `
-    <section class="hero-grid">
+    <section class="home-hero">
+      <h1 class="home-title">osuPvM</h1>
+      <p class="home-subtitle">Clientless 4K &amp; 7K Player vs. Map for osu!lazer</p>
+    </section>
+
+    <section class="home-stats" aria-label="Live ladder statistics">
       <div>
-        <div class="eyebrow" style="margin-bottom: 12px;">osu!mania · 4K &amp; 7K · Strictly osu!lazer</div>
-        <h1 class="hero-title">Clientless 4K &amp; 7K Player vs. Map for osu!lazer</h1>
-        <p class="hero-lead">
-          Queue against rated beatmap-rate challenges, play directly in osu!lazer with custom rate mods,
-          and get continuous Glicko-2+ ratings plus server-side replay Unstable Rate diagnosis after every play.
-        </p>
-        <div class="hero-actions">
-          <a href="${state.oauthConfigured ? '/api/auth/osu' : '#play'}" class="btn btn-primary btn-lg" id="hero-osu-login">
-            Login with osu!
-          </a>
-          <a href="#leaderboards" class="btn btn-secondary btn-lg">Browse Leaderboards</a>
-          <a href="#guide" class="btn btn-ghost btn-lg">Read Rules</a>
-        </div>
-        ${demoSection}
+        <div class="home-stat-label">Players</div>
+        <div class="home-stat-val">${Number(s.total_users || 0).toLocaleString()}</div>
       </div>
-
-      <div class="card">
-        <div class="panel-heading">
-          <span>Match Specification</span>
-          ${keyTag(state.keys)}
-        </div>
-        <p class="text-sm muted" style="margin: 0 0 14px;">
-          Zero custom clients, zero desktop helpers, zero Classic (osu!stable) scores. Verified straight from osu! API v2.
-        </p>
-        <div class="spec-list" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
-          <div class="spec-item">
-            <strong>95.0%</strong>
-            <span>Ranked target acc</span>
-          </div>
-          <div class="spec-item">
-            <strong>10:00</strong>
-            <span>Match window</span>
-          </div>
-        </div>
-        <div class="spec-list" style="grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 0; border-top: 0;">
-          <div class="spec-item">
-            <strong>0.75x – 1.50x</strong>
-            <span>Custom lazer rates</span>
-          </div>
-          <div class="spec-item">
-            <strong>6 Skillsets</strong>
-            <span>Stream · Jack · Tech · LN</span>
-          </div>
-        </div>
+      <div>
+        <div class="home-stat-label">Active 24h</div>
+        <div class="home-stat-val">${Number(s.active_24h_users || 0).toLocaleString()}</div>
+      </div>
+      <div>
+        <div class="home-stat-label">4K Charts</div>
+        <div class="home-stat-val">${Number(s.total_maps_4k || 0).toLocaleString()}</div>
+      </div>
+      <div>
+        <div class="home-stat-label">7K Charts</div>
+        <div class="home-stat-val">${Number(s.total_maps_7k || 0).toLocaleString()}</div>
+      </div>
+      <div>
+        <div class="home-stat-label">Matches</div>
+        <div class="home-stat-val">${Number(s.total_matches || 0).toLocaleString()}</div>
       </div>
     </section>
 
-    <section class="stats-strip" aria-label="Live ladder statistics">
-      <div class="stat-cell">
-        <div class="stat-label">Players</div>
-        <div class="stat-value">${Number(s.total_users || 0).toLocaleString()}</div>
+    <section class="home-features">
+      <div class="home-feature">
+        <h3>Player / Map Elo</h3>
+        <p>You and every beatmap rate share the same continuous Glicko-2+ rating scale across separate 4K and 7K ladders.</p>
+        <p>Queue Ranked to receive a chart near your rating, play it directly in <strong>osu!lazer</strong> with custom speed mods, and aim for <strong>95.0%</strong> accuracy within 10 minutes.</p>
       </div>
-      <div class="stat-cell">
-        <div class="stat-label">Active 24h</div>
-        <div class="stat-value c-emerald">${Number(s.active_24h_users || 0).toLocaleString()}</div>
-      </div>
-      <div class="stat-cell">
-        <div class="stat-label">4K Charts</div>
-        <div class="stat-value c-cyan">${Number(s.total_maps_4k || 0).toLocaleString()}</div>
-      </div>
-      <div class="stat-cell">
-        <div class="stat-label">7K Charts</div>
-        <div class="stat-value c-amber">${Number(s.total_maps_7k || 0).toLocaleString()}</div>
-      </div>
-      <div class="stat-cell">
-        <div class="stat-label">Matches</div>
-        <div class="stat-value">${Number(s.total_matches || 0).toLocaleString()}</div>
-      </div>
-      <div class="stat-cell">
-        <div class="stat-label">UR Replays</div>
-        <div class="stat-value">${Number(s.analyzed_replays || 0).toLocaleString()}</div>
+      <div class="home-feature">
+        <h3>Practice Mode</h3>
+        <p>Train unranked without affecting your rating. Pick a specific skillset (Stream, Chordstream, Jack, Tech, LN, or Stamina) and set your desired target accuracy.</p>
+        <p>No desktop client, overlay, or Classic (osu!stable) scores — verified directly via osu! API v2.</p>
       </div>
     </section>
 
-    <section class="steps-grid" aria-label="How osuPvM works">
-      <div class="step-card">
-        <div class="step-num">01 / QUEUE</div>
-        <h3>Draw a Rated Chart &amp; Rate</h3>
-        <p>Matchmaking selects a 4K or 7K beatmap at a specific osu!lazer rate matched to your Glicko-2 rating and 6-axis skillset vector.</p>
-      </div>
-      <div class="step-card">
-        <div class="step-num">02 / PLAY IN LAZER</div>
-        <h3>Open Direct &amp; Beat Target Acc</h3>
-        <p>Launch the beatmap via <code>osu://b/</code>, apply the required rate (DT/HT custom speed) in osu!lazer, and clear the target accuracy within 10 minutes.</p>
-      </div>
-      <div class="step-card">
-        <div class="step-num">03 / DIAGNOSE</div>
-        <h3>Continuous Rating + UR Breakdown</h3>
-        <p>Both player and chart ratings update via continuous Glicko-2+, while the server parses your <code>.osr</code> replay for hit-error histograms, lane UR, and weak 10s sections.</p>
-      </div>
+    <section class="home-cta">
+      <a href="${state.oauthConfigured ? '/api/auth/osu' : '#play'}" class="home-cta-link" id="hero-osu-login">
+        LOGIN TO PLAY
+      </a>
+      ${demoSection}
     </section>
   `;
 
@@ -770,7 +662,7 @@ function renderPlayLoggedOut(main) {
   if (heroOsu && !state.oauthConfigured) {
     heroOsu.addEventListener('click', (e) => {
       e.preventDefault();
-      showToast('OSU_CLIENT_ID / OSU_CLIENT_SECRET are not set. Use Demo Login in DEV_MODE.', 'info');
+      showToast('OSU_CLIENT_ID / OSU_CLIENT_SECRET are not set. Use Demo Login below.', 'info');
       const inp = document.getElementById('demo-username-input');
       if (inp) inp.focus();
     });
@@ -785,151 +677,101 @@ function renderPlayLobby(main) {
   const played = lad ? lad.matches_played : 0;
   const losses = Math.max(0, played - wins);
   const rank = lad ? lad.letter_rank : 'Z';
-  const weakest = findWeakestSkill(lad && lad.skills);
 
-  const skillOptions = [
-    { value: 'Weakest', label: `Weakest (${weakest.label})` },
-    { value: 'All', label: 'All' },
-    { value: 'Stream', label: 'Stream' },
-    { value: 'Chordstream', label: 'Chordstream' },
-    { value: 'Jack', label: 'Jack' },
-    { value: 'Tech', label: 'Tech' },
-    { value: 'LN', label: 'LN' },
-    { value: 'Stamina', label: 'Stamina' },
-  ];
-
-  const offsetVal = Number(state.practice.rating_offset);
-  const offsetLabel =
-    offsetVal < -50
-      ? `${offsetVal} (Chill)`
-      : offsetVal > 50
-        ? `+${offsetVal} (Push)`
-        : `${offsetVal > 0 ? '+' : ''}${offsetVal} (Even)`;
+  const skillOptions = ['All', ...SKILL_DEFS.map((d) => d.label)];
 
   main.innerHTML = `
-    <section class="player-status-bar">
-      <div class="status-identity">
+    <section class="lobby-status">
+      <div class="lobby-identity">
         ${renderAvatar(state.user, 'md')}
         <div>
-          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-            <strong style="font-size:1.1rem;">${esc(state.user.username)}</strong>
+          <div class="profile-name-row">
+            <strong style="font-size:1.15rem;">${esc(state.user.username)}</strong>
             ${keyTag(state.keys)}
-            ${renderRankBadge(rank)}
           </div>
-          <div class="text-xs muted mono" style="margin-top:3px;">
-            ${lad && lad.global_rank ? `Global #${lad.global_rank}` : 'Provisional ladder'} · <a href="#profile/${state.user.user_id}" class="c-accent">View full profile →</a>
+          <div class="light-font mono" style="margin-top:3px;">
+            ${lad && lad.global_rank ? `#${lad.global_rank}` : 'Provisional'} · <a href="#profile/${state.user.user_id}" class="link-underline">Profile</a>
           </div>
         </div>
       </div>
 
-      <div class="status-metrics">
-        <div class="metric-item">
-          <span class="metric-label">Rating</span>
-          <span class="metric-val">${rating} <span class="muted text-xs">±${rd}</span></span>
+      <div class="lobby-metrics">
+        <div class="entity-stats">
+          <div class="entity-stats-row">
+            <span class="entity-stats-left"><strong>${rating}</strong></span>
+            <span class="entity-stats-sep">±</span>
+            <span class="entity-stats-right">${rd}</span>
+          </div>
+          <div class="entity-stats-row">
+            <span class="entity-stats-left c-win">${wins}W</span>
+            <span class="entity-stats-sep">/</span>
+            <span class="entity-stats-right c-loss">${losses}L</span>
+          </div>
         </div>
-        <div class="metric-item">
-          <span class="metric-label">Record</span>
-          <span class="metric-val">
-            <span class="c-emerald">${wins}W</span>
-            <span class="dim"> / </span>
-            <span class="c-coral">${losses}L</span>
-            <span class="muted text-xs"> (${fmtWinRate(wins, played)})</span>
-          </span>
-        </div>
-        <div class="metric-item">
-          <span class="metric-label">Weakest Skill</span>
-          <span class="metric-val">
-            <span class="tag tag-loss">${esc(weakest.label)} ${weakest.value >= 0 ? '+' : ''}${Math.round(weakest.value)}</span>
-          </span>
-        </div>
+        ${renderRankBadge(rank, true)}
       </div>
     </section>
 
+    <hr class="section-hr" />
+
     <section class="queue-grid">
-      <div class="card queue-card">
-        <div>
-          <div class="eyebrow c-accent" style="margin-bottom:6px;">Competitive Ladder</div>
-          <div class="panel-heading">
-            <span>Ranked Queue</span>
-            ${keyTag(state.keys)}
-          </div>
-          <p class="text-sm muted" style="margin:0;">
-            Face a beatmap-rate calibrated to your ${state.keys}K rating. Continuous Glicko-2+ rewards accuracy margin above or below 95.0% and updates your 6-axis skillset offsets.
-          </p>
-          <div class="spec-list">
-            <div class="spec-item">
-              <strong>95.0%</strong>
-              <span>Target acc</span>
-            </div>
-            <div class="spec-item">
-              <strong>10:00</strong>
-              <span>Match timer</span>
-            </div>
-            <div class="spec-item">
-              <strong>Glicko-2+</strong>
-              <span>Continuous acc</span>
-            </div>
-          </div>
+      <div class="queue-col">
+        <h2>
+          <span>Ranked</span>
+          ${keyTag(state.keys)}
+        </h2>
+        <p class="queue-desc">
+          Play a rated chart matched to your ${state.keys}K Elo. Continuous Glicko-2+ rewards accuracy margin around 95.0%.
+        </p>
+        <div class="spec-row">
+          <div><span>Target</span><strong>95.0%</strong></div>
+          <div><span>Window</span><strong>10:00</strong></div>
+          <div><span>Client</span><strong>osu!lazer</strong></div>
         </div>
-        <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
-          <span class="text-xs muted mono">Strictly osu!lazer · No CL / NF / EZ / HO</span>
+        <div>
           <button type="button" class="btn btn-accent btn-lg" id="btn-queue-ranked">
             Queue Ranked (${state.keys}K)
           </button>
         </div>
       </div>
 
-      <div class="card queue-card">
-        <div>
-          <div class="eyebrow muted" style="margin-bottom:6px;">Unranked · Zero Rating Risk</div>
-          <div class="panel-heading">
-            <span>Practice Queue</span>
-            <span class="tag">Full UR Diagnosis</span>
-          </div>
-          <p class="text-sm muted" style="margin:0;">
-            Target a specific pattern, adjust accuracy goals, or push above your rating without affecting ranked Glicko-2.
-          </p>
+      <div class="queue-col">
+        <h2>
+          <span>Practice</span>
+          <span class="tag">Unranked</span>
+        </h2>
+        <p class="queue-desc">
+          Pick a skillset and target accuracy without affecting your ranked rating.
+        </p>
 
-          <div class="form-stack">
-            <div class="field-group">
-              <label>
-                <span>Skill Focus</span>
-                <span class="mono text-xs c-accent">${esc(state.practice.skill)}</span>
-              </label>
-              <div class="skill-chips" id="practice-skill-chips">
-                ${skillOptions
-                  .map(
-                    (opt) => `
-                  <button type="button" class="chip${state.practice.skill === opt.value ? ' is-active' : ''}" data-practice-skill="${esc(opt.value)}">
-                    ${esc(opt.label)}
-                  </button>
-                `
-                  )
-                  .join('')}
-              </div>
-            </div>
-
-            <div class="field-group">
-              <label for="practice-acc-slider">
-                <span>Target Accuracy</span>
-                <span class="mono" id="practice-acc-val">${Number(state.practice.target_acc).toFixed(1)}%</span>
-              </label>
-              <input type="range" id="practice-acc-slider" class="range-input" min="92" max="99" step="0.5" value="${state.practice.target_acc}" />
-              <div class="range-scale"><span>92%</span><span>95.5%</span><span>99%</span></div>
-            </div>
-
-            <div class="field-group">
-              <label for="practice-offset-slider">
-                <span>Challenge Offset</span>
-                <span class="mono" id="practice-offset-val">${esc(offsetLabel)}</span>
-              </label>
-              <input type="range" id="practice-offset-slider" class="range-input" min="-200" max="200" step="25" value="${state.practice.rating_offset}" />
-              <div class="range-scale"><span>-200 Chill</span><span>0 Even</span><span>+200 Push</span></div>
-            </div>
+        <div class="field-group">
+          <label>
+            <span>Skillset</span>
+            <span class="mono c-accent">${esc(state.practice.skill)}</span>
+          </label>
+          <div class="skill-chips" id="practice-skill-chips">
+            ${skillOptions
+              .map(
+                (label) => `
+              <button type="button" class="chip${state.practice.skill === label ? ' is-active' : ''}" data-practice-skill="${esc(label)}">
+                ${esc(label)}
+              </button>
+            `
+              )
+              .join('')}
           </div>
         </div>
 
-        <div style="display:flex; justify-content:flex-end;">
+        <div class="field-group">
+          <label for="practice-acc-slider">
+            <span>Target Accuracy</span>
+            <span class="mono" id="practice-acc-val">${Number(state.practice.target_acc).toFixed(1)}%</span>
+          </label>
+          <input type="range" id="practice-acc-slider" class="range-input" min="92" max="99" step="0.5" value="${state.practice.target_acc}" />
+          <div class="range-scale"><span>92%</span><span>95.5%</span><span>99%</span></div>
+        </div>
+
+        <div>
           <button type="button" class="btn btn-secondary btn-lg" id="btn-queue-practice">
             Start Practice (${state.keys}K)
           </button>
@@ -954,15 +796,6 @@ function renderPlayLobby(main) {
     state.practice.target_acc = Number(accSlider.value);
     accVal.textContent = `${state.practice.target_acc.toFixed(1)}%`;
   });
-
-  const offSlider = document.getElementById('practice-offset-slider');
-  const offVal = document.getElementById('practice-offset-val');
-  offSlider.addEventListener('input', () => {
-    const v = Number(offSlider.value);
-    state.practice.rating_offset = v;
-    offVal.textContent =
-      v < -50 ? `${v} (Chill)` : v > 50 ? `+${v} (Push)` : `${v > 0 ? '+' : ''}${v} (Even)`;
-  });
 }
 
 function renderActiveMatch(main) {
@@ -976,7 +809,7 @@ function renderActiveMatch(main) {
 
   const isRanked = match.mode === 'RANKED';
   const modeLabel = isRanked
-    ? 'RANKED MATCH'
+    ? 'RANKED'
     : `PRACTICE${match.skill_focus ? ` · ${match.skill_focus}` : ''}`;
 
   const timerCls =
@@ -990,14 +823,11 @@ function renderActiveMatch(main) {
   const devSimHtml = state.devMode
     ? `
       <div class="dev-sim-bar">
-        <div>
-          <span class="eyebrow c-amber">Dev Mode Simulator</span>
-          <span class="text-xs muted" style="margin-left:8px;">Test match settlement &amp; synthetic replay UR locally</span>
-        </div>
+        <span class="light-font">Dev Mode Simulator</span>
         <div class="dev-sim-fields">
           <label class="text-xs muted mono" for="dev-sim-acc">Acc %</label>
-          <input type="number" id="dev-sim-acc" class="input input-mono" style="width:92px; padding:6px 8px;" min="50" max="100" step="0.1" value="${state.demoSimAcc}" />
-          <label class="toggle-label" style="padding:5px 10px;">
+          <input type="number" id="dev-sim-acc" class="input mono" style="width:88px; padding:5px 8px;" min="50" max="100" step="0.1" value="${state.demoSimAcc}" />
+          <label class="toggle-label">
             <input type="checkbox" id="dev-sim-passed" ${state.demoSimPassed ? 'checked' : ''} />
             <span>Passed</span>
           </label>
@@ -1010,30 +840,33 @@ function renderActiveMatch(main) {
     : '';
 
   main.innerHTML = `
-    <article class="card match-card">
+    <article>
       <div class="match-top">
-        <div style="min-width:0; flex:1;">
-          <div class="match-badges">
-            <span class="tag ${isRanked ? 'tag-neutral' : ''}">${esc(modeLabel)}</span>
-            ${keyTag(match.keys)}
-            <span class="tag tag-neutral">${fmtRate(match.rate)}</span>
-            ${map && map.dominant_skill ? `<span class="tag">${esc(map.dominant_skill)}</span>` : ''}
-            ${map ? renderRankBadge(map.letter_rank) : ''}
-            ${map ? `<span class="mono text-xs muted">${Math.round(map.rating)} ±${Math.round(map.rd)}</span>` : ''}
+        <div class="match-identity">
+          ${renderMapThumb(map, 'match-cover')}
+          <div style="min-width:0;">
+            <div class="match-badges">
+              <span class="tag tag-neutral">${esc(modeLabel)}</span>
+              ${keyTag(match.keys)}
+              <span class="tag">${fmtRate(match.rate)}</span>
+              ${map && map.dominant_skill ? `<span class="tag">${esc(map.dominant_skill)}</span>` : ''}
+              ${map ? renderRankBadge(map.letter_rank) : ''}
+              ${map ? `<span class="mono text-xs muted">${Math.round(map.rating)} ± ${Math.round(map.rd)}</span>` : ''}
+            </div>
+            <h1 class="match-title">${esc(title)}</h1>
+            <p class="match-sub">
+              ${esc(artist)}${version ? ` <span class="mono c-accent">[${esc(version)}]</span>` : ''}${creator ? ` · mapped by ${esc(creator)}` : ''}
+            </p>
           </div>
-          <h1 class="match-title">${esc(title)}</h1>
-          <p class="match-sub">
-            ${esc(artist)}${version ? ` <span class="mono c-accent">[${esc(version)}]</span>` : ''}${creator ? ` <span class="dim">· mapped by ${esc(creator)}</span>` : ''}
-          </p>
         </div>
 
         <div class="match-timer-box">
-          <div class="eyebrow">Time Remaining</div>
+          <div class="text-xs muted" style="text-transform:uppercase; letter-spacing:0.05em;">Time Left</div>
           <div class="match-timer${timerCls}" id="active-match-timer">${fmtTimer(remaining_sec)}</div>
-          <div class="mono text-xs muted" style="margin-top:4px;">Target ≥ <strong class="c-emerald">${Number(match.target_acc).toFixed(1)}%</strong></div>
+          <div class="mono text-xs muted" style="margin-top:4px;">Target ≥ <strong class="c-win">${Number(match.target_acc).toFixed(1)}%</strong></div>
           ${
             match.accuracy !== null && match.accuracy !== undefined
-              ? `<div class="mono text-xs c-amber" style="margin-top:2px;">Best: <strong>${Number(match.accuracy).toFixed(2)}%</strong></div>`
+              ? `<div class="mono text-xs c-warn" style="margin-top:2px;">Best: <strong>${Number(match.accuracy).toFixed(2)}%</strong></div>`
               : ''
           }
         </div>
@@ -1071,27 +904,21 @@ function renderActiveMatch(main) {
       </div>
 
       <div class="match-links">
-        <a href="osu://b/${beatmapId}" class="btn btn-accent">
-          Open in osu!lazer
-        </a>
+        <a href="osu://b/${beatmapId}" class="btn btn-accent">Open in osu!lazer</a>
         ${
           beatmapsetId
             ? `<a href="https://osu.direct/d/${beatmapsetId}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">Download .osz</a>`
             : ''
         }
-        <a href="https://osu.ppy.sh/b/${beatmapId}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost">
-          osu! Page ↗
-        </a>
+        <a href="https://osu.ppy.sh/b/${beatmapId}" target="_blank" rel="noopener noreferrer" class="btn btn-ghost">osu! Page ↗</a>
       </div>
 
       <div class="match-controls">
         <div class="match-controls-left">
-          <button type="button" class="btn btn-emerald" id="btn-check-score">
-            Check Lazer Score
-          </button>
+          <button type="button" class="btn btn-win" id="btn-check-score">Check Lazer Score</button>
           <label class="toggle-label" title="Poll osu! API v2 every 12 seconds for a new qualifying lazer play">
             <input type="checkbox" id="toggle-auto-poll" ${state.autoPollEnabled ? 'checked' : ''} />
-            <span>Auto-detect score (12s)</span>
+            <span>Auto-detect (12s)</span>
             <span class="mono text-xs c-accent" id="auto-poll-status">${state.autoPollEnabled ? 'ON' : ''}</span>
           </label>
         </div>
@@ -1100,12 +927,12 @@ function renderActiveMatch(main) {
           ${
             state.resignArmed
               ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-resign">Cancel</button>
-                 <button type="button" class="btn btn-danger" id="btn-resign" title="Checks osu!lazer for your best passing score on this map and settles with continuous accuracy Elo">${
+                 <button type="button" class="btn btn-danger" id="btn-resign">${
                    match.accuracy !== null && match.accuracy !== undefined
-                     ? `Confirm Resign (Settle ${Number(match.accuracy).toFixed(2)}%)`
+                     ? `Confirm Resign (${Number(match.accuracy).toFixed(2)}%)`
                      : 'Confirm Resign'
                  }</button>`
-              : `<button type="button" class="btn btn-danger" id="btn-resign" title="Resign (automatically uses your best valid osu!lazer pass on this map for reduced near-miss Elo loss)">Resign</button>`
+              : `<button type="button" class="btn btn-danger" id="btn-resign">Resign</button>`
           }
         </div>
       </div>
@@ -1114,7 +941,6 @@ function renderActiveMatch(main) {
     </article>
   `;
 
-  // Bind controls
   document.getElementById('btn-check-score').addEventListener('click', async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true;
@@ -1159,7 +985,6 @@ function renderActiveMatch(main) {
     });
   }
 
-  // Start live countdown timer
   let localRem = Number(state.ongoing.remaining_sec ?? 600);
   timerInterval = setInterval(async () => {
     localRem = Math.max(0, localRem - 1);
@@ -1201,68 +1026,64 @@ function syncAutoPollInterval() {
 }
 
 function renderPostMatch(main) {
-  const { match_row: m, map, rating_delta, new_rating, analysis, analysisStatus } = state.lastResult;
-  const isWin = m.result === 'WIN';
+  const { match_row: m, map, rating_delta, new_rating } = state.lastResult;
   const isRanked = m.mode === 'RANKED';
   const deltaNum = Number(rating_delta);
   const hasDelta = isRanked && rating_delta !== null && rating_delta !== undefined && !Number.isNaN(deltaNum);
-  const deltaColor = deltaNum > 0 ? 'c-emerald' : deltaNum < 0 ? 'c-coral' : 'muted';
+  const deltaColor = deltaNum > 0 ? 'c-win' : deltaNum < 0 ? 'c-loss' : 'muted';
 
   const title = map ? map.title : `Beatmap #${m.beatmap_id}`;
   const sub = map ? `${map.artist} [${map.version}]` : '';
 
   main.innerHTML = `
-    <section class="card" style="margin-bottom: 20px;">
+    <section>
       <div class="result-banner">
-        <div>
-          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
-            <span class="outcome-pill outcome-${esc(m.result)}">${esc(m.result)}</span>
-            <span class="tag">${esc(m.mode)}</span>
-            ${keyTag(m.keys)}
-            <span class="tag tag-neutral">${fmtRate(m.played_rate || m.rate)}</span>
-            ${m.accuracy !== null && m.accuracy !== undefined ? `<span class="tag ${isWin ? 'tag-win' : 'tag-loss'}">${Number(m.accuracy).toFixed(2)}% acc</span>` : ''}
+        <div class="match-identity">
+          ${renderMapThumb(map, 'match-cover')}
+          <div style="min-width:0;">
+            <div class="match-badges">
+              <span class="outcome-pill outcome-pill-lg outcome-${esc(m.result)}">${esc(m.result)}</span>
+              <span class="tag">${esc(m.mode)}</span>
+              ${keyTag(m.keys)}
+              <span class="tag">${fmtRate(m.played_rate || m.rate)}</span>
+              ${m.accuracy !== null && m.accuracy !== undefined ? `<span class="tag tag-neutral">${Number(m.accuracy).toFixed(2)}%</span>` : ''}
+            </div>
+            <h1 class="match-title">${esc(title)}</h1>
+            <p class="match-sub">${esc(sub)}</p>
           </div>
-          <h1 class="section-title">${esc(title)}</h1>
-          <p class="section-subtitle">${esc(sub)}</p>
         </div>
 
         <div class="text-right">
           ${
             hasDelta
               ? `
-                <div class="eyebrow">Rating Change</div>
+                <div class="text-xs muted" style="text-transform:uppercase; letter-spacing:0.05em;">Rating Change</div>
                 <div class="delta-display ${deltaColor}">${fmtDelta(deltaNum)}</div>
                 <div class="mono text-xs muted">New rating: <strong>${Math.round(Number(new_rating ?? m.rating_after ?? m.rating_before))}</strong></div>
               `
               : `
-                <div class="eyebrow">Unrated Session</div>
-                <div class="mono text-lg muted">±0.0</div>
+                <div class="text-xs muted" style="text-transform:uppercase; letter-spacing:0.05em;">Unrated Practice</div>
+                <div class="delta-display muted">±0.0</div>
               `
           }
         </div>
       </div>
 
+      <hr class="section-hr-subtle" />
+
       <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;">
         <div style="display:flex; flex-wrap:wrap; gap:10px;">
           <button type="button" class="btn btn-accent" id="btn-queue-again">
-            ${isRanked ? `Queue Ranked Again (${m.keys}K)` : `Practice Again (${m.keys}K)`}
+            ${isRanked ? `Queue Ranked Again (${state.keys}K)` : `Practice Again (${state.keys}K)`}
           </button>
           <button type="button" class="btn btn-secondary" id="btn-back-lobby">Back to Lobby</button>
         </div>
         ${
           state.user
-            ? `<a href="#profile/${state.user.user_id}" class="btn btn-ghost btn-sm">View Profile &amp; History →</a>`
+            ? `<a href="#profile/${state.user.user_id}" class="link-underline light-font">View Profile &amp; History →</a>`
             : ''
         }
       </div>
-    </section>
-
-    <section class="card">
-      <div class="panel-heading" style="margin-bottom: 16px;">
-        <span>Replay UR Diagnosis</span>
-        <span class="mono text-xs muted">Match #${m.match_id}</span>
-      </div>
-      ${renderReplayDiagnosisHtml(analysis, analysisStatus)}
     </section>
   `;
 
@@ -1274,206 +1095,13 @@ function renderPostMatch(main) {
     }
   });
   document.getElementById('btn-back-lobby').addEventListener('click', () => {
-    clearAnalysisPoll();
     state.lastResult = null;
     renderPlayView();
   });
 }
 
 // ============================================================================
-// Reusable Replay UR Diagnosis Renderer (Post-Match & Drawer)
-// ============================================================================
-function renderReplayDiagnosisHtml(analysis, status = 'unavailable') {
-  if (status === 'queued') {
-    return `
-      <div class="loading-state" style="padding: 32px 12px;">
-        <span class="spinner" aria-hidden="true"></span>
-        <span>Downloading &amp; analyzing osu!lazer <code>.osr</code> replay…</span>
-        <span class="text-xs dim">The server processes replays in the background (~8s queue). This view updates automatically.</span>
-      </div>
-    `;
-  }
-
-  if (!analysis) {
-    return `
-      <div class="empty-state" style="padding: 28px 12px;">
-        <span class="mono text-sm">Replay UR diagnosis unavailable for this match.</span>
-        <span class="text-xs dim">Resigned/timed-out matches or plays without a stored osu!lazer replay have no hit-error data.</span>
-      </div>
-    `;
-  }
-
-  const ur = Number(analysis.unstable_rate || 0);
-  const meanOff = Number(analysis.mean_offset_ms || 0);
-  const offSign = meanOff >= 0 ? '+' : '';
-  const offDir = Math.abs(meanOff) < 3 ? 'centered' : meanOff > 0 ? 'late' : 'early';
-  const ma = Number(analysis.ma_ratio || 0);
-  const earlyPct = Math.round(Number(analysis.early_ratio || 0) * 100);
-  const latePct = Math.round(Number(analysis.late_ratio || 0) * 100);
-  const j = analysis.judgements || { max: 0, great: 0, ok: 0, meh: 0, bad: 0, miss: 0 };
-
-  const lnHtml = analysis.ln
-    ? `
-      <div class="ln-diag-strip">
-        <span class="eyebrow c-accent" style="align-self:center;">LN Tails (${analysis.ln.total_lns})</span>
-        <span class="mono">Release UR: <strong>${Number(analysis.ln.release_ur).toFixed(1)}</strong></span>
-        <span class="mono">Mean Release: <strong>${analysis.ln.release_mean_offset_ms >= 0 ? '+' : ''}${Number(analysis.ln.release_mean_offset_ms).toFixed(1)}ms</strong></span>
-        <span class="mono">Early Releases: <strong class="${analysis.ln.early_release_pct > 55 ? 'c-amber' : ''}">${Number(analysis.ln.early_release_pct).toFixed(1)}%</strong></span>
-      </div>
-    `
-    : '';
-
-  const weakSections = Array.isArray(analysis.weak_sections) ? analysis.weak_sections : [];
-  const weakHtml =
-    weakSections.length > 0
-      ? `
-        <div class="weak-sections-list">
-          ${weakSections
-            .map(
-              (sec) => `
-            <div class="weak-row">
-              <span class="mono">${fmtDuration(sec.start_sec)}–${fmtDuration(sec.end_sec)}</span>
-              <span class="tag">${esc(sec.pattern)}</span>
-              <span class="mono text-xs muted">
-                <strong class="${sec.accuracy < 92 ? 'c-coral' : ''}">${Number(sec.accuracy).toFixed(2)}%</strong>
-                · ${Number(sec.ur).toFixed(1)} UR
-                · ${sec.mean_offset_ms >= 0 ? '+' : ''}${Number(sec.mean_offset_ms).toFixed(1)}ms
-              </span>
-              <span class="mono text-xs ${sec.misses > 0 ? 'c-coral' : 'dim'}">${sec.misses} miss</span>
-            </div>
-          `
-            )
-            .join('')}
-        </div>
-      `
-      : `<p class="text-sm dim" style="margin:0;">No major weak 10-second windows flagged.</p>`;
-
-  const insights = Array.isArray(analysis.insights) ? analysis.insights : [];
-  const insightsHtml =
-    insights.length > 0
-      ? `<ul class="insights-list">${insights.map((line) => `<li>${esc(line)}</li>`).join('')}</ul>`
-      : `<p class="text-sm dim" style="margin:0;">No coaching notes generated.</p>`;
-
-  return `
-    <div class="ur-kpi-strip">
-      <div class="ur-kpi">
-        <div class="ur-kpi-label">Unstable Rate</div>
-        <div class="ur-kpi-val c-accent">${ur.toFixed(1)}</div>
-        <div class="ur-kpi-sub">lower is tighter</div>
-      </div>
-      <div class="ur-kpi">
-        <div class="ur-kpi-label">Mean Offset</div>
-        <div class="ur-kpi-val ${Math.abs(meanOff) >= 8 ? 'c-amber' : ''}">${offSign}${meanOff.toFixed(1)}ms</div>
-        <div class="ur-kpi-sub">${offDir}</div>
-      </div>
-      <div class="ur-kpi">
-        <div class="ur-kpi-label">MA Ratio</div>
-        <div class="ur-kpi-val">${ma.toFixed(2)} : 1</div>
-        <div class="ur-kpi-sub">MAX / 300</div>
-      </div>
-      <div class="ur-kpi">
-        <div class="ur-kpi-label">Early / Late</div>
-        <div class="ur-kpi-val"><span class="c-cyan">${earlyPct}%</span> / <span class="c-amber">${latePct}%</span></div>
-        <div class="ur-kpi-sub">&lt;-2ms vs &gt;+2ms</div>
-      </div>
-      <div class="ur-kpi">
-        <div class="ur-kpi-label">Sim. Accuracy</div>
-        <div class="ur-kpi-val">${Number(analysis.simulated_accuracy || 0).toFixed(2)}%</div>
-        <div class="ur-kpi-sub">${j.miss} misses</div>
-      </div>
-    </div>
-
-    <div class="judgement-strip">
-      <span class="judge-item"><span class="judge-dot" style="background:#22d3ee;"></span>MAX <strong>${j.max}</strong></span>
-      <span class="judge-item"><span class="judge-dot" style="background:#f59e0b;"></span>300 <strong>${j.great}</strong></span>
-      <span class="judge-item"><span class="judge-dot" style="background:#10b981;"></span>200 <strong>${j.ok}</strong></span>
-      <span class="judge-item"><span class="judge-dot" style="background:#94a3b8;"></span>100 <strong>${j.meh}</strong></span>
-      <span class="judge-item"><span class="judge-dot" style="background:#fb923c;"></span>50 <strong>${j.bad}</strong></span>
-      <span class="judge-item"><span class="judge-dot" style="background:#ef4444;"></span>MISS <strong class="${j.miss > 0 ? 'c-coral' : ''}">${j.miss}</strong></span>
-    </div>
-
-    ${lnHtml}
-
-    <div class="ur-grid-2">
-      <div>
-        <h3 class="ur-block-title">
-          <span>Hit-Error Histogram</span>
-          <span class="dim">-100ms to +100ms</span>
-        </h3>
-        ${renderHitErrorHistogram(analysis.histogram, meanOff, ur)}
-      </div>
-      <div>
-        <h3 class="ur-block-title">
-          <span>Per-Column &amp; Hand Breakdown</span>
-          <span class="dim">${(analysis.columns || []).length} lanes</span>
-        </h3>
-        ${renderColumnBreakdown(analysis.columns, analysis.hands)}
-      </div>
-    </div>
-
-    <div class="ur-grid-2" style="margin-bottom:0;">
-      <div>
-        <h3 class="ur-block-title"><span>Weakest 10s Sections</span></h3>
-        ${weakHtml}
-      </div>
-      <div>
-        <h3 class="ur-block-title"><span>Actionable Insights</span></h3>
-        ${insightsHtml}
-      </div>
-    </div>
-  `;
-}
-
-// ============================================================================
-// Slide-Over Replay UR Diagnosis Drawer (from Profile matches)
-// ============================================================================
-async function openUrDrawer(matchId, metaTitle = '') {
-  const backdrop = document.getElementById('ur-drawer-backdrop');
-  const titleEl = document.getElementById('ur-drawer-title');
-  const kickerEl = document.getElementById('ur-drawer-kicker');
-  const bodyEl = document.getElementById('ur-drawer-body');
-  if (!backdrop || !bodyEl) return;
-
-  clearDrawerPoll();
-  state.drawerMatchId = matchId;
-  kickerEl.textContent = `REPLAY UR DIAGNOSIS · MATCH #${matchId}`;
-  titleEl.textContent = metaTitle || `Match #${matchId}`;
-  bodyEl.innerHTML = `
-    <div class="loading-state">
-      <span class="spinner" aria-hidden="true"></span>
-      <span>Loading replay diagnosis…</span>
-    </div>
-  `;
-  backdrop.hidden = false;
-
-  const fetchAndShow = async () => {
-    try {
-      const res = await api.getMatchAnalysis(matchId);
-      if (state.drawerMatchId !== matchId) return;
-      bodyEl.innerHTML = renderReplayDiagnosisHtml(res.analysis, res.status);
-      if (res.status === 'queued' && !drawerPollInterval) {
-        drawerPollInterval = setInterval(fetchAndShow, 4000);
-      } else if (res.status !== 'queued') {
-        clearDrawerPoll();
-      }
-    } catch (err) {
-      clearDrawerPoll();
-      bodyEl.innerHTML = `<div class="empty-state c-coral">${esc(err.message)}</div>`;
-    }
-  };
-
-  await fetchAndShow();
-}
-
-function closeUrDrawer() {
-  clearDrawerPoll();
-  state.drawerMatchId = null;
-  const backdrop = document.getElementById('ur-drawer-backdrop');
-  if (backdrop) backdrop.hidden = true;
-}
-
-// ============================================================================
-// VIEW 2: LEADERBOARDS (Players / Maps)
+// VIEW 2: LEADERBOARDS (QuaverPvM Entity Rows)
 // ============================================================================
 async function loadLeaderboardsView() {
   const main = document.getElementById('app-main');
@@ -1488,7 +1116,7 @@ async function loadLeaderboardsView() {
     }
     renderLeaderboardsView();
   } catch (err) {
-    main.innerHTML = `<div class="card empty-state c-coral">${esc(err.message)}</div>`;
+    main.innerHTML = `<div class="empty-state c-loss">${esc(err.message)}</div>`;
   }
 }
 
@@ -1508,132 +1136,111 @@ function renderLeaderboardsView() {
   const main = document.getElementById('app-main');
   if (!main) return;
 
-  const sortArrow = (k) =>
-    state.lbSort.key === k ? (state.lbSort.dir === 'asc' ? ' ▲' : ' ▼') : '';
-  const sortCls = (k) => `is-sortable${state.lbSort.key === k ? ' is-sorted' : ''}`;
-
-  let tableHtml = '';
+  let listHtml = '';
 
   if (state.lbTab === 'players') {
     const rows = sortArray(state.lbPlayers || [], state.lbSort, (u, k) => {
       if (k === 'username') return u.username || '';
-      if (k === 'winrate') return u.matches_played ? u.wins / u.matches_played : 0;
       if (k === 'matches_played') return u.matches_played;
       return u.rating;
     });
 
-    const bodyRows =
+    listHtml =
       rows.length === 0
-        ? `<tr><td colspan="6" class="text-center muted" style="padding:32px;">No players found on the ${state.keys}K ladder yet.</td></tr>`
-        : rows
-            .map((u, idx) => {
-              const rankPos = u.global_rank || idx + 1;
-              const losses = Math.max(0, u.matches_played - u.wins);
-              return `
-                <tr class="is-clickable" data-open-profile="${u.user_id}">
-                  <td class="mono muted">#${rankPos}</td>
-                  <td>
-                    <div style="display:flex; align-items:center; gap:10px;">
-                      ${renderAvatar(u, 'sm')}
-                      <strong>${esc(u.username)}</strong>
-                      ${u.country_code ? `<span class="mono text-xs dim">${esc(u.country_code)}</span>` : ''}
+        ? `<div class="empty-state">No players found on the ${state.keys}K ladder yet.</div>`
+        : `<div class="entity-list">
+            ${rows
+              .map((u, idx) => {
+                const pos = u.global_rank || idx + 1;
+                const losses = Math.max(0, u.matches_played - u.wins);
+                return `
+                  <div class="entity-row is-clickable" data-open-profile="${u.user_id}">
+                    <span class="entity-rank">#${pos}</span>
+                    <div class="entity-main">
+                      ${renderAvatar(u, 'md')}
+                      <div class="entity-text">
+                        <span class="entity-title is-link">${esc(u.username)}</span>
+                        <span class="entity-sub">${esc(u.country_code || '')} · ${fmtWinRate(u.wins, u.matches_played)} win rate</span>
+                      </div>
                     </div>
-                  </td>
-                  <td>${renderRankBadge(u.letter_rank)}</td>
-                  <td class="mono text-right">
-                    <strong>${Math.round(u.rating)}</strong>
-                    <span class="dim text-xs"> ±${Math.round(u.rd)}</span>
-                  </td>
-                  <td class="mono text-right">
-                    <span class="c-emerald">${u.wins}</span>–<span class="c-coral">${losses}</span>
-                  </td>
-                  <td class="mono text-right">${fmtWinRate(u.wins, u.matches_played)}</td>
-                </tr>
-              `;
-            })
-            .join('');
-
-    tableHtml = `
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th style="width:68px;">#</th>
-            <th class="${sortCls('username')}" data-lb-sort="username">Player${sortArrow('username')}</th>
-            <th style="width:76px;">Rank</th>
-            <th class="text-right ${sortCls('rating')}" data-lb-sort="rating">Rating${sortArrow('rating')}</th>
-            <th class="text-right ${sortCls('matches_played')}" data-lb-sort="matches_played">W–L${sortArrow('matches_played')}</th>
-            <th class="text-right ${sortCls('winrate')}" data-lb-sort="winrate">Win %${sortArrow('winrate')}</th>
-          </tr>
-        </thead>
-        <tbody>${bodyRows}</tbody>
-      </table>
-    `;
+                    <div class="entity-right">
+                      <div class="entity-stats">
+                        <div class="entity-stats-row">
+                          <span class="entity-stats-left"><strong>${Math.round(u.rating)}</strong></span>
+                          <span class="entity-stats-sep">±</span>
+                          <span class="entity-stats-right">${Math.round(u.rd)}</span>
+                        </div>
+                        <div class="entity-stats-row">
+                          <span class="entity-stats-left c-win">${u.wins}W</span>
+                          <span class="entity-stats-sep">/</span>
+                          <span class="entity-stats-right c-loss">${losses}L</span>
+                        </div>
+                      </div>
+                      ${renderRankBadge(u.letter_rank, true)}
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>`;
   } else {
     const rows = sortArray(state.lbMaps || [], state.lbSort, (m, k) => {
       if (k === 'stars') return m.stars;
-      if (k === 'bpm') return m.bpm;
       if (k === 'matches_played') return m.matches_played;
-      if (k === 'winrate') return m.matches_played ? m.wins / m.matches_played : 0;
       return m.rating;
     });
 
-    const bodyRows =
+    listHtml =
       rows.length === 0
-        ? `<tr><td colspan="8" class="text-center muted" style="padding:32px;">No ${state.keys}K charts indexed yet.</td></tr>`
-        : rows
-            .map(
-              (m, idx) => `
-                <tr>
-                  <td class="mono muted">#${idx + 1}</td>
-                  <td>
-                    <span class="map-cell-title">${esc(m.title)}</span>
-                    <span class="map-cell-sub">${esc(m.artist)} · [${esc(m.version)}]</span>
-                  </td>
-                  <td class="mono">${fmtRate(m.rate)}</td>
-                  <td><span class="tag">${esc(m.dominant_skill)}</span></td>
-                  <td>${renderRankBadge(m.letter_rank)}</td>
-                  <td class="mono text-right">
-                    <strong>${Math.round(m.rating)}</strong>
-                    <span class="dim text-xs"> ±${Math.round(m.rd)}</span>
-                  </td>
-                  <td class="mono text-right">${Number(m.stars).toFixed(2)}★</td>
-                  <td class="mono text-right">${m.matches_played}</td>
-                </tr>
-              `
-            )
-            .join('');
-
-    tableHtml = `
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th style="width:62px;">#</th>
-            <th>Beatmap</th>
-            <th style="width:74px;">Rate</th>
-            <th style="width:110px;">Skill</th>
-            <th style="width:70px;">Rank</th>
-            <th class="text-right ${sortCls('rating')}" data-lb-sort="rating">Rating${sortArrow('rating')}</th>
-            <th class="text-right ${sortCls('stars')}" data-lb-sort="stars">Stars${sortArrow('stars')}</th>
-            <th class="text-right ${sortCls('matches_played')}" data-lb-sort="matches_played">Plays${sortArrow('matches_played')}</th>
-          </tr>
-        </thead>
-        <tbody>${bodyRows}</tbody>
-      </table>
-    `;
+        ? `<div class="empty-state">No ${state.keys}K charts indexed yet.</div>`
+        : `<div class="entity-list">
+            ${rows
+              .map((m, idx) => {
+                const losses = Math.max(0, m.matches_played - m.wins);
+                return `
+                  <div class="entity-row">
+                    <span class="entity-rank">#${idx + 1}</span>
+                    <div class="entity-main">
+                      <a href="osu://b/${m.beatmap_id}" title="Open in osu!lazer">${renderMapThumb(m)}</a>
+                      <div class="entity-text">
+                        <a href="https://osu.ppy.sh/b/${m.beatmap_id}" target="_blank" rel="noopener noreferrer" class="entity-title is-link">${esc(m.artist)} - ${esc(m.title)}</a>
+                        <span class="entity-sub">${esc(m.version)} · ${fmtRate(m.rate)} · ${esc(m.dominant_skill)} · ${Number(m.stars).toFixed(2)}★</span>
+                      </div>
+                    </div>
+                    <div class="entity-right">
+                      <div class="entity-stats">
+                        <div class="entity-stats-row">
+                          <span class="entity-stats-left"><strong>${Math.round(m.rating)}</strong></span>
+                          <span class="entity-stats-sep">±</span>
+                          <span class="entity-stats-right">${Math.round(m.rd)}</span>
+                        </div>
+                        <div class="entity-stats-row">
+                          <span class="entity-stats-left">${m.wins}W</span>
+                          <span class="entity-stats-sep">/</span>
+                          <span class="entity-stats-right">${losses}L</span>
+                        </div>
+                      </div>
+                      ${renderRankBadge(m.letter_rank, true)}
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>`;
   }
 
   main.innerHTML = `
-    <div class="section-header">
+    <div class="page-title-row">
       <div>
-        <h1 class="section-title">${state.keys}K Leaderboards</h1>
-        <p class="section-subtitle">Click any player to inspect rating history, skillset profile, and replay UR reports.</p>
+        <h1 class="page-title">${state.keys}K Leaderboards</h1>
+        <p class="page-subtitle">Select any player to inspect rating history and ranked match results.</p>
       </div>
       ${keyTag(state.keys)}
     </div>
 
     <div class="toolbar">
       <div class="segmented" role="tablist">
-        <button type="button" class="${state.lbTab === 'players' ? 'is-active' : ''}" data-lb-tab="players">Players</button>
+        <button type="button" class="${state.lbTab === 'players' ? 'is-active' : ''}" data-lb-tab="players">Users</button>
         <button type="button" class="${state.lbTab === 'maps' ? 'is-active' : ''}" data-lb-tab="maps">Maps</button>
       </div>
 
@@ -1645,15 +1252,11 @@ function renderLeaderboardsView() {
               <span>Ranked only (10+ matches)</span>
             </label>
           `
-          : `<a href="#maps" class="btn btn-ghost btn-sm">Filter &amp; search all maps →</a>`
+          : `<a href="#maps" class="link-underline light-font">Filter &amp; search all maps →</a>`
       }
     </div>
 
-    <div class="table-card">
-      <div class="table-scroll">
-        ${tableHtml}
-      </div>
-    </div>
+    ${listHtml}
   `;
 
   document.querySelectorAll('[data-lb-tab]').forEach((btn) => {
@@ -1675,27 +1278,15 @@ function renderLeaderboardsView() {
     });
   }
 
-  document.querySelectorAll('[data-lb-sort]').forEach((th) => {
-    th.addEventListener('click', () => {
-      const key = th.dataset.lbSort;
-      if (state.lbSort.key === key) {
-        state.lbSort.dir = state.lbSort.dir === 'desc' ? 'asc' : 'desc';
-      } else {
-        state.lbSort = { key, dir: key === 'username' ? 'asc' : 'desc' };
-      }
-      renderLeaderboardsView();
-    });
-  });
-
-  document.querySelectorAll('[data-open-profile]').forEach((tr) => {
-    tr.addEventListener('click', () => {
-      navigate(`#profile/${tr.dataset.openProfile}`);
+  document.querySelectorAll('[data-open-profile]').forEach((row) => {
+    row.addEventListener('click', () => {
+      navigate(`#profile/${row.dataset.openProfile}`);
     });
   });
 }
 
 // ============================================================================
-// VIEW 3: MAPS (Skillset chips + live search + direct osu:// & .osz links)
+// VIEW 3: MAPS (Filterable Chart Pool)
 // ============================================================================
 async function loadMapsView() {
   const main = document.getElementById('app-main');
@@ -1709,13 +1300,13 @@ async function loadMapsView() {
 }
 
 function renderMapsShell(main) {
-  const skills = ['All', 'Stream', 'Chordstream', 'Jack', 'Tech', 'LN', 'Stamina'];
+  const skills = ['All', ...SKILL_DEFS.map((d) => d.label)];
 
   main.innerHTML = `
-    <div class="section-header">
+    <div class="page-title-row">
       <div>
-        <h1 class="section-title">${state.keys}K Chart Pool</h1>
-        <p class="section-subtitle">Rated beatmap-rate combinations with direct osu!lazer deep links and .osz downloads.</p>
+        <h1 class="page-title">${state.keys}K Maps</h1>
+        <p class="page-subtitle">Rated beatmap-rate combinations with direct osu!lazer and .osz links.</p>
       </div>
       ${keyTag(state.keys)}
     </div>
@@ -1731,31 +1322,29 @@ function renderMapsShell(main) {
           .join('')}
       </div>
 
-      <input type="search" id="maps-search-input" class="input search-input" placeholder="Search title, artist, mapper, diff…" value="${esc(state.mapsQuery)}" />
+      <input type="search" id="maps-search-input" class="input search-input" placeholder="Search title, artist, diff…" value="${esc(state.mapsQuery)}" />
     </div>
 
-    <div class="table-card">
-      <div class="table-scroll">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th style="width:66px;">Rank</th>
-              <th class="is-sortable" data-maps-sort="rating">Rating</th>
-              <th>Beatmap</th>
-              <th style="width:72px;">Rate</th>
-              <th style="width:108px;">Skill</th>
-              <th class="text-right is-sortable" data-maps-sort="stars">Stars</th>
-              <th class="text-right is-sortable" data-maps-sort="bpm">BPM</th>
-              <th class="text-right">OD</th>
-              <th class="text-right is-sortable" data-maps-sort="ln_ratio">LN%</th>
-              <th class="text-right">Links</th>
-            </tr>
-          </thead>
-          <tbody id="maps-table-body" data-keys="${state.keys}">
-            <tr><td colspan="10" class="text-center muted" style="padding:30px;">Loading charts…</td></tr>
-          </tbody>
-        </table>
-      </div>
+    <div class="table-scroll">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th style="width:48px;">Rank</th>
+            <th class="is-sortable" style="width:94px;" data-maps-sort="rating">Rating</th>
+            <th>Beatmap</th>
+            <th class="text-right" style="width:54px;">Rate</th>
+            <th style="width:92px;">Skill</th>
+            <th class="text-right is-sortable" style="width:58px;" data-maps-sort="stars">Stars</th>
+            <th class="text-right is-sortable" style="width:48px;" data-maps-sort="bpm">BPM</th>
+            <th class="text-right" style="width:40px;">OD</th>
+            <th class="text-right is-sortable" style="width:46px;" data-maps-sort="ln_ratio">LN%</th>
+            <th class="text-right" style="width:96px;">Links</th>
+          </tr>
+        </thead>
+        <tbody id="maps-table-body" data-keys="${state.keys}">
+          <tr><td colspan="10" class="text-center muted" style="padding:28px;">Loading charts…</td></tr>
+        </tbody>
+      </table>
     </div>
   `;
 
@@ -1796,7 +1385,7 @@ async function fetchAndRenderMapsRows() {
     state.mapsList = await api.getMapLeaderboard(state.keys, state.mapsSkill, state.mapsQuery.trim());
     renderMapsRowsOnly();
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="10" class="text-center c-coral" style="padding:28px;">${esc(err.message)}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="10" class="text-center c-loss" style="padding:24px;">${esc(err.message)}</td></tr>`;
   }
 }
 
@@ -1810,7 +1399,7 @@ function renderMapsRowsOnly() {
 
   const sorted = sortArray(state.mapsList || [], state.mapsSort, (m, k) => m[k]);
   if (sorted.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="10" class="text-center muted" style="padding:32px;">No ${state.keys}K beatmaps match your filter.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="10" class="text-center muted" style="padding:28px;">No ${state.keys}K beatmaps match your filter.</td></tr>`;
     return;
   }
 
@@ -1818,26 +1407,26 @@ function renderMapsRowsOnly() {
     .map(
       (m) => `
       <tr>
-        <td>${renderRankBadge(m.letter_rank)}</td>
-        <td class="mono">
+        <td class="nowrap">${renderRankBadge(m.letter_rank)}</td>
+        <td class="mono nowrap">
           <strong>${Math.round(m.rating)}</strong>
-          <span class="dim text-xs"> ±${Math.round(m.rd)}</span>
+          <span class="dim text-xs">±${Math.round(m.rd)}</span>
         </td>
         <td>
           <span class="map-cell-title">${esc(m.title)}</span>
-          <span class="map-cell-sub">${esc(m.artist)} · [${esc(m.version)}] <span class="dim">by ${esc(m.creator)}</span></span>
+          <span class="map-cell-sub">${esc(m.artist)} · [${esc(m.version)}]</span>
         </td>
-        <td class="mono">${fmtRate(m.rate)}</td>
-        <td><span class="tag">${esc(m.dominant_skill)}</span></td>
-        <td class="mono text-right">${Number(m.stars).toFixed(2)}★</td>
-        <td class="mono text-right">${Math.round(m.bpm)}</td>
-        <td class="mono text-right">${Number(m.od).toFixed(1)}</td>
-        <td class="mono text-right">${Math.round(Number(m.ln_ratio || 0) * 100)}%</td>
-        <td class="text-right">
+        <td class="mono text-right nowrap">${fmtRate(m.rate)}</td>
+        <td class="nowrap"><span class="tag">${esc(m.dominant_skill)}</span></td>
+        <td class="mono text-right nowrap">${Number(m.stars).toFixed(2)}★</td>
+        <td class="mono text-right nowrap">${Math.round(m.bpm)}</td>
+        <td class="mono text-right nowrap">${Number(m.od).toFixed(1)}</td>
+        <td class="mono text-right nowrap">${Math.round(Number(m.ln_ratio || 0) * 100)}%</td>
+        <td class="text-right nowrap">
           <div class="row-links">
-            <a href="osu://b/${m.beatmap_id}" class="link-pill" title="Open directly in osu!lazer">lazer</a>
+            <a href="osu://b/${m.beatmap_id}" class="link-pill" title="Open in osu!lazer">lazer</a>
             <a href="https://osu.direct/d/${m.beatmapset_id}" target="_blank" rel="noopener noreferrer" class="link-pill" title="Download .osz">.osz</a>
-            <a href="https://osu.ppy.sh/b/${m.beatmap_id}" target="_blank" rel="noopener noreferrer" class="link-pill" title="View on osu.ppy.sh">web</a>
+            <a href="https://osu.ppy.sh/b/${m.beatmap_id}" target="_blank" rel="noopener noreferrer" class="link-pill" title="osu! page">web</a>
           </div>
         </td>
       </tr>
@@ -1847,7 +1436,7 @@ function renderMapsRowsOnly() {
 }
 
 // ============================================================================
-// VIEW 4: PROFILE (Summary, Rating History SVG, 6-axis Skills, Matches + UR)
+// VIEW 4: PROFILE (Uniform header badges, full-width Rating Plot, Ranked-Only Matches)
 // ============================================================================
 async function loadProfileView() {
   const main = document.getElementById('app-main');
@@ -1856,12 +1445,12 @@ async function loadProfileView() {
   const targetId = state.profileUserId || (state.user && state.user.user_id);
   if (!targetId) {
     main.innerHTML = `
-      <div class="card empty-state">
-        <h2 style="margin:0;">Sign in to view your Profile</h2>
-        <p class="muted" style="margin:0;">Log in via osu! or Demo Mode, or pick any player from the Leaderboards.</p>
+      <div class="empty-state">
+        <h2 style="margin:0; color:#fff;">Sign in to view your Profile</h2>
+        <p class="light-font" style="margin:0;">Log in via osu! or Demo Mode, or pick any player from Leaderboards.</p>
         <div style="display:flex; gap:10px; margin-top:8px;">
-          <a href="#play" class="btn btn-primary">Go to Play</a>
-          <a href="#leaderboards" class="btn btn-secondary">Browse Leaderboards</a>
+          <a href="#play" class="btn btn-accent">Go to Play</a>
+          <a href="#leaderboards" class="btn btn-secondary">Leaderboards</a>
         </div>
       </div>
     `;
@@ -1874,7 +1463,7 @@ async function loadProfileView() {
     state.profileData = await api.getUserProfile(targetId, state.keys);
     renderProfileView();
   } catch (err) {
-    main.innerHTML = `<div class="card empty-state c-coral">${esc(err.message)}</div>`;
+    main.innerHTML = `<div class="empty-state c-loss">${esc(err.message)}</div>`;
   }
 }
 
@@ -1889,78 +1478,71 @@ function renderProfileView() {
   const played = ladder ? ladder.matches_played : 0;
   const losses = Math.max(0, played - wins);
   const rank = ladder ? ladder.letter_rank : 'Z';
-  const weakest = findWeakestSkill(ladder && ladder.skills);
 
-  const matchList = Array.isArray(matches) ? matches : [];
+  // Ranked completed matches only
+  const matchList = (Array.isArray(matches) ? matches : []).filter(
+    ({ match: m }) => m && m.mode === 'RANKED' && m.result !== 'ONGOING'
+  );
+
   const matchRowsHtml =
     matchList.length === 0
-      ? `<tr><td colspan="7" class="text-center muted" style="padding:30px;">No matches played yet.</td></tr>`
+      ? `<tr><td colspan="7" class="text-center muted" style="padding:28px;">No ranked matches played yet.</td></tr>`
       : matchList
           .map(({ match: m, map }) => {
             const title = map ? map.title : `Beatmap #${m.beatmap_id}`;
             const sub = map ? `${map.artist} [${map.version}]` : '';
             const delta =
-              m.mode === 'RANKED' && m.rating_after !== null && m.rating_after !== undefined
+              m.rating_after !== null && m.rating_after !== undefined
                 ? m.rating_after - m.rating_before
                 : null;
-            const deltaCls = delta > 0 ? 'c-emerald' : delta < 0 ? 'c-coral' : 'dim';
-            const resCls = m.result === 'WIN' ? 'tag-win' : m.result === 'ONGOING' ? 'tag-neutral' : 'tag-loss';
-            const canInspect = m.has_analysis || m.score_id !== null;
+            const deltaCls = delta > 0 ? 'c-win' : delta < 0 ? 'c-loss' : 'muted';
             return `
               <tr>
-                <td>
-                  <span class="tag ${resCls}">${esc(m.result)}</span>
-                  <span class="mono text-xs dim" style="margin-left:4px;">${m.mode === 'PRACTICE' ? 'PRAC' : 'RNK'}</span>
+                <td class="nowrap">
+                  <span class="outcome-pill outcome-${esc(m.result)}">${esc(m.result)}</span>
                 </td>
-                <td>${keyTag(m.keys)}</td>
+                <td class="nowrap">${keyTag(m.keys)}</td>
                 <td>
                   <span class="map-cell-title">${esc(title)}</span>
                   <span class="map-cell-sub">${esc(sub)}</span>
                 </td>
-                <td class="mono">${fmtRate(m.played_rate || m.rate)}</td>
-                <td class="mono text-right">${m.accuracy !== null && m.accuracy !== undefined ? `${Number(m.accuracy).toFixed(2)}%` : '—'}</td>
-                <td class="mono text-right ${deltaCls}">${delta !== null ? fmtDelta(delta) : '—'}</td>
-                <td class="text-right">
-                  <div style="display:inline-flex; align-items:center; gap:8px;">
-                    <span class="mono text-xs dim">${fmtDateRelative(m.completed_at || m.created_at)}</span>
-                    ${
-                      canInspect
-                        ? `<button type="button" class="btn btn-secondary btn-sm" data-inspect-match="${m.match_id}" data-inspect-title="${esc(title)} (${fmtRate(m.played_rate || m.rate)})">Inspect UR</button>`
-                        : `<span class="mono text-xs dim">—</span>`
-                    }
-                  </div>
-                </td>
+                <td class="mono text-right nowrap">${fmtRate(m.played_rate || m.rate)}</td>
+                <td class="mono text-right nowrap">${m.accuracy !== null && m.accuracy !== undefined ? `${Number(m.accuracy).toFixed(2)}%` : '—'}</td>
+                <td class="mono text-right nowrap ${deltaCls}">${delta !== null ? fmtDelta(delta) : '—'}</td>
+                <td class="mono text-right nowrap muted text-xs">${fmtDateRelative(m.completed_at || m.created_at)}</td>
               </tr>
             `;
           })
           .join('');
 
   main.innerHTML = `
-    <section class="card profile-header">
-      <div class="status-identity">
+    <section class="profile-header">
+      <div class="profile-identity">
         ${renderAvatar(user, 'md')}
         <div>
-          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-            <h1 class="section-title" style="margin:0;">${esc(user.username)}</h1>
-            ${user.country_code ? `<span class="tag">${esc(user.country_code)}</span>` : ''}
-            ${keyTag(state.keys)}
-            ${renderRankBadge(rank, true)}
+          <div class="profile-name-row">
+            <h1 class="profile-name">${esc(user.username)}</h1>
+            <div class="profile-meta-pills">
+              ${user.country_code ? `<span class="tag tag-neutral">${esc(user.country_code)}</span>` : ''}
+              ${keyTag(state.keys)}
+              ${renderRankBadge(rank)}
+            </div>
           </div>
-          <div class="mono text-xs muted" style="margin-top:5px;">
+          <div class="light-font mono" style="margin-top:5px;">
             ${ladder && ladder.global_rank ? `Global #${ladder.global_rank} in ${state.keys}K` : `Unranked provisional in ${state.keys}K`}
             · osu! ID ${user.user_id}
           </div>
         </div>
       </div>
 
-      <div class="status-metrics">
+      <div class="profile-metrics">
         <div class="metric-item">
           <span class="metric-label">Rating</span>
           <span class="metric-val">${rating} <span class="muted text-xs">±${rd}</span></span>
         </div>
         <div class="metric-item">
           <span class="metric-label">Record</span>
-          <span class="metric-val"><span class="c-emerald">${wins}W</span> / <span class="c-coral">${losses}L</span></span>
+          <span class="metric-val"><span class="c-win">${wins}W</span> / <span class="c-loss">${losses}L</span></span>
         </div>
         <div class="metric-item">
           <span class="metric-label">Win Rate</span>
@@ -1969,48 +1551,34 @@ function renderProfileView() {
       </div>
     </section>
 
-    <section class="profile-charts-grid">
-      <div class="card">
-        <div class="panel-heading">
-          <span>Rating History (${state.keys}K)</span>
-          <span class="mono text-xs muted">${(history || []).length} checkpoints</span>
-        </div>
-        ${renderRatingHistoryChart(history, { keys: state.keys })}
-      </div>
+    <hr class="section-hr" />
 
-      <div class="card" style="display:flex; flex-direction:column; justify-content:space-between; gap:16px;">
-        <div>
-          <div class="panel-heading">
-            <span>6-Axis Skillset Offsets</span>
-            <span class="mono text-xs muted">vs ${rating} base</span>
-          </div>
-          ${renderSkillOffsets(ladder && ladder.skills, rating)}
-        </div>
-        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding-top:12px; border-top:1px solid var(--border);">
-          <span class="text-xs muted">Weakest axis: <strong class="c-coral">${esc(weakest.label)}</strong></span>
-          <button type="button" class="btn btn-accent btn-sm" id="btn-practice-weakest">
-            Practice Weakest (${esc(weakest.label)})
-          </button>
-        </div>
-      </div>
+    <section>
+      <h2 class="section-heading">
+        <span>Rating Plot (${state.keys}K)</span>
+        <span class="mono light-font">${(history || []).length} matches</span>
+      </h2>
+      ${renderRatingHistoryChart(history, { keys: state.keys, rank })}
     </section>
 
-    <section class="table-card">
-      <div style="padding: 16px 20px; border-bottom: 1px solid var(--border); display:flex; align-items:center; justify-content:space-between;">
-        <h2 style="margin:0; font-size:1rem; font-weight:700;">Recent Matches</h2>
-        <span class="mono text-xs muted">Last ${matchList.length} plays (4K &amp; 7K)</span>
-      </div>
+    <hr class="section-hr" />
+
+    <section>
+      <h2 class="section-heading">
+        <span>Recent Matches</span>
+        <span class="mono light-font">Last ${matchList.length} ranked</span>
+      </h2>
       <div class="table-scroll">
         <table class="data-table">
           <thead>
             <tr>
-              <th style="width:126px;">Outcome</th>
-              <th style="width:62px;">Keys</th>
+              <th style="width:94px;">Outcome</th>
+              <th style="width:60px;">Keys</th>
               <th>Beatmap</th>
-              <th style="width:74px;">Rate</th>
-              <th class="text-right" style="width:92px;">Acc</th>
-              <th class="text-right" style="width:88px;">Delta</th>
-              <th class="text-right" style="width:176px;">Replay UR</th>
+              <th class="text-right" style="width:72px;">Rate</th>
+              <th class="text-right" style="width:84px;">Acc</th>
+              <th class="text-right" style="width:80px;">Delta</th>
+              <th class="text-right" style="width:90px;">When</th>
             </tr>
           </thead>
           <tbody>${matchRowsHtml}</tbody>
@@ -2018,37 +1586,10 @@ function renderProfileView() {
       </div>
     </section>
   `;
-
-  document.getElementById('btn-practice-weakest').addEventListener('click', async () => {
-    state.practice.skill = weakest.label;
-    if (!state.loggedIn) {
-      showToast('Sign in first to start a Practice match.', 'info');
-      navigate('#play');
-      return;
-    }
-    if (state.ongoing) {
-      showToast('Finish or resign your active match first.', 'info');
-      navigate('#play');
-      return;
-    }
-    navigate('#play');
-    await handleQueuePractice({
-      keys: state.keys,
-      skill: weakest.label,
-      target_acc: state.practice.target_acc,
-      rating_offset: state.practice.rating_offset,
-    });
-  });
-
-  document.querySelectorAll('[data-inspect-match]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      openUrDrawer(Number(btn.dataset.inspectMatch), btn.dataset.inspectTitle || '');
-    });
-  });
 }
 
 // ============================================================================
-// VIEW 5: GUIDE (osu!lazer rules, mods, Glicko-2+, Tetr.io ranks, Replay UR)
+// VIEW 5: GUIDE (QuaverPvM FAQ style)
 // ============================================================================
 function renderGuideView() {
   const main = document.getElementById('app-main');
@@ -2072,77 +1613,59 @@ function renderGuideView() {
     ['C-', '550+'],
     ['D+', '525+'],
     ['D', '500+'],
-    ['Z', '<10 plays'],
+    ['Z', '<10'],
   ];
 
   const allowedMods = ['DT', 'NC', 'HT', 'DC', 'MR', 'CS', 'HR', 'SD', 'PF', 'HD', 'FI', 'FL', 'CO', 'MU'];
   const bannedMods = ['CL (Classic/Stable)', 'NF', 'EZ', 'HO (Hold Off)', 'NR (No Release)', 'DA (Diff Adjust)', 'RD (Random)'];
 
   main.innerHTML = `
-    <div class="section-header">
+    <div class="page-title-row">
       <div>
-        <h1 class="section-title">osuPvM Guide &amp; Rules</h1>
-        <p class="section-subtitle">Clientless osu!lazer Player vs. Map specifications, rating math, and replay diagnostics.</p>
+        <h1 class="page-title">Guide &amp; Rules</h1>
+        <p class="page-subtitle">How osuPvM works, allowed osu!lazer mods, and rating tiers.</p>
       </div>
     </div>
 
-    <div class="guide-grid">
-      <article class="card guide-card">
-        <h3>1. Strictly osu!lazer &amp; Clientless Flow</h3>
-        <p>
-          osuPvM requires no desktop companion app. Sign in with osu! OAuth2, draw a beatmap + rate pair, open the chart in <strong>osu!lazer</strong> via <code>osu://b/</code>, and complete the play within the <strong>10:00 timer</strong>.
-        </p>
-        <p>
-          When you click <em>Check Lazer Score</em> (or enable 12s auto-detect), the server queries osu! API v2 directly, verifies timestamps, confirms the play is a native lazer score (no <code>CL</code> mod), and checks that your played rate is greater than or equal to the required rate.
-        </p>
-      </article>
+    <article class="faq-entry">
+      <h2>1. How does playing work?</h2>
+      <p>Sign in with osu! OAuth2, draw a beatmap and rate pair, open the chart in <strong>osu!lazer</strong> via <code>osu://b/</code>, and finish the play within the <strong>10:00 timer</strong>.</p>
+      <p>No desktop companion app is required. When you click <em>Check Lazer Score</em> (or enable 12s auto-detect), the server verifies your play directly through osu! API v2.</p>
+    </article>
 
-      <article class="card guide-card">
-        <h3>2. Mod Whitelist &amp; Disallowed Mods</h3>
-        <p>
-          Custom playback rates use osu!lazer's <code>speed_change</code> setting on DT/NC/HT/DC. Playing faster than the required rate is allowed; playing slower is rejected.
-        </p>
-        <div class="eyebrow c-emerald" style="margin-top:10px;">Whitelisted Mods</div>
-        <div class="mod-list">
-          ${allowedMods.map((m) => `<span class="tag tag-win">${m}</span>`).join('')}
-        </div>
-        <div class="eyebrow c-coral">Rejected Mods</div>
-        <div class="mod-list" style="margin-bottom:0;">
-          ${bannedMods.map((m) => `<span class="tag tag-loss">${m}</span>`).join('')}
-        </div>
-      </article>
+    <hr class="section-hr-subtle" />
 
-      <article class="card guide-card">
-        <h3>3. Continuous Glicko-2+ &amp; Skillset Vectors</h3>
-        <p>
-          Standard binary win/loss rating wastes accuracy information. osuPvM maps your accuracy margin around the <strong>95.0%</strong> threshold onto a smooth continuous score in <code>[0.0, 1.0]</code>: a 98.8% clear scores higher than a 95.1% scrape, and a 94.6% near-miss loses less rating than a fail or resign.
-        </p>
-        <p>
-          Both player and chart ratings update simultaneously, rate wins/losses propagate monotonically across neighboring rates of the same beatmap, and every match refines your <strong>6-axis skillset offsets</strong> (Stream, Chordstream, Jack, Tech, LN, Stamina) within <code>[-250, +250]</code>.
-        </p>
-      </article>
-
-      <article class="card guide-card">
-        <h3>4. Server-Side Replay UR Diagnosis</h3>
-        <p>
-          After every completed play with an available osu!lazer replay, the server downloads the <code>.osr</code> payload and matches every press and LN release against the parsed <code>.osu</code> chart at the played rate.
-        </p>
-        <p>
-          Each diagnosis report computes true <strong>Unstable Rate (UR)</strong>, mean millisecond offset, MA ratio (MAX:300), a 25-bin <code>-100ms..+100ms</code> hit-error histogram, per-column and Left vs. Right hand splits, LN tail release stability, and your 3 weakest 10-second windows with plain-English coaching insights.
-        </p>
-      </article>
-    </div>
-
-    <article class="card">
-      <div class="panel-heading">
-        <span>Tetr.io-Inspired Rank Tiers</span>
-        <span class="mono text-xs muted">4K &amp; 7K rated independently · Provisional Z below 10 matches (5 for maps)</span>
+    <article class="faq-entry">
+      <h2>2. Which mods are allowed?</h2>
+      <p>Custom playback rates use osu!lazer's <code>speed_change</code> setting on DT/NC/HT/DC. Playing faster than the assigned rate is allowed; playing slower is rejected.</p>
+      <div class="light-font" style="margin-top:8px;">Allowed</div>
+      <div class="mod-list">
+        ${allowedMods.map((m) => `<span class="tag mod-tag-ok">${m}</span>`).join('')}
       </div>
-      <div class="tiers-grid">
+      <div class="light-font">Rejected</div>
+      <div class="mod-list" style="margin-bottom:0;">
+        ${bannedMods.map((m) => `<span class="tag mod-tag-ban">${m}</span>`).join('')}
+      </div>
+    </article>
+
+    <hr class="section-hr-subtle" />
+
+    <article class="faq-entry">
+      <h2>3. Ranked vs. Practice</h2>
+      <p>In <strong>Ranked</strong>, both player and map ratings update using continuous Glicko-2+ centered at <strong>95.0%</strong> accuracy: higher accuracy earns a stronger win, while a passing near-miss below 95.0% softens the rating loss compared to failing or resigning.</p>
+      <p>In <strong>Practice</strong>, ratings never change. Pick any skillset (or <code>All</code>) and a target accuracy slider between <code>92%</code> and <code>99%</code>; the matchmaker automatically scales chart difficulty to match the chosen accuracy goal.</p>
+    </article>
+
+    <hr class="section-hr-subtle" />
+
+    <article class="faq-entry">
+      <h2>4. What does my letter rank mean?</h2>
+      <p>4K and 7K ratings are tracked independently. Players are provisional (<code>Z</code>) until completing 10 ranked matches (5 for maps).</p>
+      <div class="tiers-row">
         ${tiers
           .map(
             ([label, min]) => `
-          <div class="tier-cell">
+          <div class="tier-item">
             ${renderRankBadge(label)}
             <span class="mono text-xs muted">${min}</span>
           </div>
@@ -2160,27 +1683,10 @@ function renderGuideView() {
 async function init() {
   updateHeaderKeymode();
 
-  // Bind 4K / 7K toggle
   document.querySelectorAll('[data-keys-btn]').forEach((btn) => {
     btn.addEventListener('click', () => setKeys(Number(btn.dataset.keysBtn)));
   });
 
-  // Drawer close handlers
-  const drawerBackdrop = document.getElementById('ur-drawer-backdrop');
-  const drawerClose = document.getElementById('ur-drawer-close');
-  if (drawerClose) drawerClose.addEventListener('click', closeUrDrawer);
-  if (drawerBackdrop) {
-    drawerBackdrop.addEventListener('click', (e) => {
-      if (e.target === drawerBackdrop) closeUrDrawer();
-    });
-  }
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && state.drawerMatchId !== null) {
-      closeUrDrawer();
-    }
-  });
-
-  // Check OAuth error query param from /api/auth/callback
   const params = new URLSearchParams(window.location.search);
   const authErr = params.get('auth_error');
   if (authErr) {
