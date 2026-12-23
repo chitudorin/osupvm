@@ -148,9 +148,10 @@ pub fn parse_and_analyze_osu_with_stars(
             }
             "TimingPoints" => {
                 if !got_bpm {
-                    let parts: Vec<&str> = line.split(',').collect();
-                    if parts.len() >= 2 {
-                        if let Ok(beat_len) = parts[1].trim().parse::<f64>() {
+                    let mut parts = line.split(',');
+                    let _offset = parts.next();
+                    if let Some(beat_len_str) = parts.next() {
+                        if let Ok(beat_len) = beat_len_str.trim().parse::<f64>() {
                             if beat_len > 0.0 {
                                 base_bpm = (60_000.0 / beat_len) * rate;
                                 got_bpm = true;
@@ -160,23 +161,26 @@ pub fn parse_and_analyze_osu_with_stars(
                 }
             }
             "HitObjects" => {
-                let parts: Vec<&str> = line.split(',').collect();
-                if parts.len() >= 5 {
-                    let x: i32 = parts[0].trim().parse().unwrap_or(0);
-                    let t: f64 = parts[2].trim().parse().unwrap_or(0.0);
-                    let obj_type: i32 = parts[3].trim().parse().unwrap_or(1);
-                    let is_ln = (obj_type & 128) != 0;
-                    let end_t = if is_ln && parts.len() >= 6 {
-                        parts[5]
-                            .split(':')
-                            .next()
-                            .and_then(|s| s.trim().parse::<f64>().ok())
-                            .unwrap_or(t)
-                    } else {
-                        t
-                    };
-                    raw_objects.push((x, t / rate, obj_type, end_t.max(t) / rate));
-                }
+                let mut parts = line.split(',');
+                let Some(p0) = parts.next() else { continue };
+                let Some(_p1) = parts.next() else { continue };
+                let Some(p2) = parts.next() else { continue };
+                let Some(p3) = parts.next() else { continue };
+                let Some(_p4) = parts.next() else { continue };
+                let x: i32 = p0.trim().parse().unwrap_or(0);
+                let t: f64 = p2.trim().parse().unwrap_or(0.0);
+                let obj_type: i32 = p3.trim().parse().unwrap_or(1);
+                let is_ln = (obj_type & 128) != 0;
+                let end_t = if is_ln {
+                    parts
+                        .next()
+                        .and_then(|p5| p5.split(':').next())
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .unwrap_or(t)
+                } else {
+                    t
+                };
+                raw_objects.push((x, t / rate, obj_type, end_t.max(t) / rate));
             }
             _ => {}
         }

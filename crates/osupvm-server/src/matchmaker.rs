@@ -1,7 +1,7 @@
 use crate::state::AppState;
 use anyhow::{anyhow, Result};
 use osupvm_core::db::{MapRow, MatchRow, UserLadderRow};
-use rand::Rng;
+use ring::rand::{SecureRandom, SystemRandom};
 use std::sync::Arc;
 
 pub const MATCH_TIMEOUT_SECS: i64 = 10 * 60; // 10 minutes
@@ -15,9 +15,27 @@ pub struct QueueParams {
     pub rating_offset: f64,
 }
 
-pub async fn matchmake(state: &Arc<AppState>, user_id: i64, params: QueueParams) -> Result<(MatchRow, MapRow)> {
+fn random_index(len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let mut buf = [0u8; 8];
+    let rng = SystemRandom::new();
+    let val = if rng.fill(&mut buf).is_ok() {
+        u64::from_le_bytes(buf)
+    } else {
+        osupvm_core::time::unix_now_secs() as u64
+    };
+    (val as usize) % len
+}
+
+pub async fn matchmake(
+    state: &Arc<AppState>,
+    user_id: i64,
+    params: QueueParams,
+) -> Result<(MatchRow, MapRow)> {
     let (match_row, map) = {
-        let db = state.db.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+        let mut db = state.db.write().map_err(|_| anyhow!("db lock poisoned"))?;
 
         // Return existing active match if still within timeout
         if let Some(ongoing) = db.get_ongoing_match(user_id)? {
@@ -32,7 +50,6 @@ pub async fn matchmake(state: &Arc<AppState>, user_id: i64, params: QueueParams)
 
         let excluded = db.recent_mapset_ids(user_id, BLACKLIST_LAST_N_MAPSETS)?;
 
-        // Resolve explicit skill focus from player selection (ignoring "All" or empty)
         let resolved_skill: Option<String> = match params.skill_focus.as_deref() {
             Some(s) if !s.is_empty() && !s.eq_ignore_ascii_case("All") => Some(s.to_string()),
             _ => None,
@@ -46,7 +63,11 @@ pub async fn matchmake(state: &Arc<AppState>, user_id: i64, params: QueueParams)
         let mut picked: Option<MapRow> = None;
 
         for attempt in 0..14 {
-            let use_excluded = if attempt < 8 { excluded.as_slice() } else { &[] };
+            let use_excluded = if attempt < 8 {
+                excluded.as_slice()
+            } else {
+                &[]
+            };
             let use_skill = if attempt < 10 {
                 resolved_skill.as_deref()
             } else {
@@ -64,8 +85,7 @@ pub async fn matchmake(state: &Arc<AppState>, user_id: i64, params: QueueParams)
             )?;
 
             if !candidates.is_empty() {
-                let mut rng = rand::thread_rng();
-                let idx = rng.gen_range(0..candidates.len());
+                let idx = random_index(candidates.len());
                 picked = Some(candidates[idx].clone());
                 break;
             }
@@ -103,7 +123,7 @@ mod tests {
     use crate::state::{AppConfig, LeaderboardCache};
     use osupvm_core::db::Db;
     use osupvm_core::glicko2::target_acc_to_rating_offset;
-    use std::sync::{Mutex, RwLock};
+    use std::sync::RwLock;
 
     fn test_state() -> Arc<AppState> {
         let mut db = Db::open_in_memory().unwrap();
@@ -113,8 +133,7 @@ mod tests {
             port: 8080,
             public_url: "http://localhost:8080".into(),
             db_path: ":memory:".into(),
-            charts_dir: "/tmp".into(),
-            web_dir: "./web".into(),
+            persist_local_db: false,
             osu_client_id: String::new(),
             osu_client_secret: String::new(),
             osu_callback_url: "http://localhost:8080/api/auth/callback".into(),
@@ -125,7 +144,7 @@ mod tests {
         };
         Arc::new(AppState {
             config,
-            db: Mutex::new(db),
+            db: RwLock::new(db),
             cache: RwLock::new(LeaderboardCache::default()),
             osu: OsuApiClient::new(String::new(), String::new(), String::new()),
             firestore: None,
@@ -136,8 +155,9 @@ mod tests {
     async fn practice_high_target_acc_picks_lower_rated_map() {
         let state = test_state();
         {
-            let db = state.db.lock().unwrap();
-            db.upsert_user(10, "AccTester", "", "RO", 1500.0, 1500.0).unwrap();
+            let mut db = state.db.write().unwrap();
+            db.upsert_user(10, "AccTester", "", "RO", 1500.0, 1500.0)
+                .unwrap();
         }
         let (_m98, map98) = matchmake(
             &state,
@@ -155,8 +175,9 @@ mod tests {
 
         let state2 = test_state();
         {
-            let db = state2.db.lock().unwrap();
-            db.upsert_user(11, "BaseTester", "", "RO", 1500.0, 1500.0).unwrap();
+            let mut db = state2.db.write().unwrap();
+            db.upsert_user(11, "BaseTester", "", "RO", 1500.0, 1500.0)
+                .unwrap();
         }
         let (_m95, map95) = matchmake(
             &state2,
@@ -184,8 +205,9 @@ mod tests {
     async fn practice_explicit_skill_focus_selects_matching_skill() {
         let state = test_state();
         {
-            let db = state.db.lock().unwrap();
-            db.upsert_user(20, "JackTester", "", "RO", 1450.0, 1450.0).unwrap();
+            let mut db = state.db.write().unwrap();
+            db.upsert_user(20, "JackTester", "", "RO", 1450.0, 1450.0)
+                .unwrap();
         }
         let (m, map) = matchmake(
             &state,

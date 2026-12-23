@@ -406,9 +406,8 @@ async function handleQueueRanked() {
       match: res.match,
       map: res.map,
       remaining_sec: Number(res.remaining_sec ?? 600),
-      expected_win_prob: null,
+      expected_win_prob: res.expected_win_prob ?? null,
     };
-    await refreshOngoingMatch();
     showToast(`Ranked ${state.keys}K match started — 10:00 on the clock.`, 'success');
     renderPlayView();
   } catch (err) {
@@ -430,9 +429,8 @@ async function handleQueuePractice(customParams = null) {
       match: res.match,
       map: res.map,
       remaining_sec: Number(res.remaining_sec ?? 600),
-      expected_win_prob: null,
+      expected_win_prob: res.expected_win_prob ?? null,
     };
-    await refreshOngoingMatch();
     showToast(`Practice ${params.keys}K match started (${params.skill}).`, 'success');
     renderPlayView();
   } catch (err) {

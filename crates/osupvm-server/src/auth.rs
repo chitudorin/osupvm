@@ -3,44 +3,72 @@ use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use osupvm_core::time::unix_now_secs;
+use ring::hmac;
 use std::sync::Arc;
 
-type HmacSha256 = Hmac<Sha256>;
 pub const SESSION_COOKIE: &str = "osupvm_session";
 pub const OAUTH_STATE_COOKIE: &str = "osupvm_oauth_state";
 
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for pair in b.chunks_exact(2) {
+        out.push((val(pair[0])? << 4) | val(pair[1])?);
+    }
+    Some(out)
+}
+
 pub fn sign_user_cookie(user_id: i64, secret: &str) -> String {
-    let exp = chrono::Utc::now().timestamp() + 60 * 60 * 24 * 30;
+    let exp = unix_now_secs() + 60 * 60 * 24 * 30;
     let payload = format!("{user_id}:{exp}");
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
-    mac.update(payload.as_bytes());
-    let sig = hex::encode(mac.finalize().into_bytes());
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let tag = hmac::sign(&key, payload.as_bytes());
+    let sig = hex_encode(tag.as_ref());
     URL_SAFE_NO_PAD.encode(format!("{payload}:{sig}"))
 }
 
 pub fn verify_user_cookie(token: &str, secret: &str) -> Option<i64> {
     let raw = URL_SAFE_NO_PAD.decode(token).ok()?;
     let decoded = String::from_utf8(raw).ok()?;
-    let parts: Vec<&str> = decoded.split(':').collect();
-    if parts.len() != 3 {
+    let mut parts = decoded.split(':');
+    let uid_s = parts.next()?;
+    let exp_s = parts.next()?;
+    let sig_hex = parts.next()?;
+    if parts.next().is_some() {
         return None;
     }
-    let user_id: i64 = parts[0].parse().ok()?;
-    let exp: i64 = parts[1].parse().ok()?;
-    if exp < chrono::Utc::now().timestamp() {
+    let user_id: i64 = uid_s.parse().ok()?;
+    let exp: i64 = exp_s.parse().ok()?;
+    if exp < unix_now_secs() {
         return None;
     }
-    let payload = format!("{}:{}", parts[0], parts[1]);
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
-    mac.update(payload.as_bytes());
-    let expected = hex::encode(mac.finalize().into_bytes());
-    if expected == parts[2] {
-        Some(user_id)
-    } else {
-        None
-    }
+    let sig = hex_decode(sig_hex)?;
+    let payload = format!("{uid_s}:{exp_s}");
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    hmac::verify(&key, payload.as_bytes(), &sig).ok()?;
+    Some(user_id)
 }
 
 pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {

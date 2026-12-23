@@ -1,23 +1,25 @@
-FROM rust:1-slim-bookworm AS builder
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+FROM rust:1-alpine AS builder
+RUN apk add --no-cache musl-dev ca-certificates
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
-RUN cargo build --release -p osupvm-server
-
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-WORKDIR /app
-COPY --from=builder /app/target/release/osupvm-server /usr/local/bin/osupvm-server
+COPY crates/osupvm-core ./crates/osupvm-core
+COPY crates/osupvm-server ./crates/osupvm-server
 COPY web ./web
-RUN mkdir -p /app/data/charts
+RUN sed -i '/"crates\/osupvm-indexer",/d' Cargo.toml
+RUN TARGET="$(rustc -vV | sed -n 's/^host: //p')" && \
+    RUSTFLAGS="-C force-unwind-tables=no" cargo build --release --target "$TARGET" -p osupvm-server && \
+    cp "target/$TARGET/release/osupvm-server" /osupvm-server && \
+    mkdir -p /app/empty-data
+
+FROM scratch
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /osupvm-server /osupvm-server
+COPY --from=builder /app/empty-data /app/data
 
 ENV HOST=0.0.0.0
 ENV PORT=8080
 ENV DB_PATH=/app/data/osupvm.db
-ENV CHARTS_DIR=/app/data/charts
-ENV WEB_DIR=/app/web
 ENV DEV_MODE=false
 
 EXPOSE 8080
-CMD ["osupvm-server"]
+ENTRYPOINT ["/osupvm-server"]

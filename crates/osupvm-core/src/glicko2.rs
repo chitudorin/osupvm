@@ -108,6 +108,15 @@ impl SkillVector {
             stamina: r(self.stamina),
         }
     }
+
+    pub fn is_zero(&self) -> bool {
+        self.stream == 0.0
+            && self.chordstream == 0.0
+            && self.jack == 0.0
+            && self.tech == 0.0
+            && self.ln == 0.0
+            && self.stamina == 0.0
+    }
 }
 
 fn to_mu(rating: f64) -> f64 {

@@ -1,7 +1,9 @@
+use crate::http_client::{url_encode, HttpClient};
 use anyhow::{bail, Result};
-use chrono::{DateTime, Duration, Utc};
 use osupvm_core::mods::LazerMod;
+use osupvm_core::time::unix_now_secs;
 use serde::Deserialize;
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,11 +65,11 @@ pub struct OsuBestScore {
 
 struct CachedToken {
     token: String,
-    expires_at: DateTime<Utc>,
+    expires_at_secs: i64,
 }
 
 pub struct OsuApiClient {
-    http: reqwest::Client,
+    http: HttpClient,
     client_id: String,
     client_secret: String,
     callback_url: String,
@@ -76,11 +78,10 @@ pub struct OsuApiClient {
 
 impl OsuApiClient {
     pub fn new(client_id: String, client_secret: String, callback_url: String) -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent("osuPvM/0.1 (https://github.com/chitudorin/osupvm)")
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .expect("reqwest client");
+        let http = HttpClient::new(
+            Duration::from_secs(15),
+            "osuPvM/0.2 (https://github.com/chitudorin/osupvm)",
+        );
         Self {
             http,
             client_id,
@@ -93,43 +94,46 @@ impl OsuApiClient {
     pub fn authorize_url(&self, state: &str) -> String {
         format!(
             "https://osu.ppy.sh/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope=public+identify&state={}",
-            urlencoding::encode(&self.client_id),
-            urlencoding::encode(&self.callback_url),
-            urlencoding::encode(state),
+            url_encode(&self.client_id),
+            url_encode(&self.callback_url),
+            url_encode(state),
         )
     }
 
     pub async fn exchange_code(&self, code: &str) -> Result<OsuTokenResponse> {
         let res = self
             .http
-            .post("https://osu.ppy.sh/oauth/token")
-            .json(&serde_json::json!({
-                "client_id": self.client_id,
-                "client_secret": self.client_secret,
-                "code": code,
-                "grant_type": "authorization_code",
-                "redirect_uri": self.callback_url,
-            }))
-            .send()
+            .post_json(
+                "https://osu.ppy.sh/oauth/token",
+                None,
+                &serde_json::json!({
+                    "client_id": self.client_id,
+                    "client_secret": self.client_secret,
+                    "code": code,
+                    "grant_type": "authorization_code",
+                    "redirect_uri": self.callback_url,
+                }),
+            )
             .await?;
-        if !res.status().is_success() {
-            bail!("osu! OAuth token exchange failed: HTTP {}", res.status());
+        if !res.is_success() {
+            bail!("osu! OAuth token exchange failed: HTTP {}", res.status);
         }
-        Ok(res.json().await?)
+        res.json()
     }
 
     pub async fn get_me_mania(&self, user_access_token: &str) -> Result<OsuUserMe> {
         let res = self
             .http
-            .get("https://osu.ppy.sh/api/v2/me/mania")
-            .bearer_auth(user_access_token)
-            .header("x-api-version", "20240529")
-            .send()
+            .get(
+                "https://osu.ppy.sh/api/v2/me/mania",
+                Some(user_access_token),
+                &[("x-api-version", "20240529")],
+            )
             .await?;
-        if !res.status().is_success() {
-            bail!("osu! /me/mania failed: HTTP {}", res.status());
+        if !res.is_success() {
+            bail!("osu! /me/mania failed: HTTP {}", res.status);
         }
-        Ok(res.json().await?)
+        res.json()
     }
 
     async fn get_app_token(&self) -> Result<String> {
@@ -138,29 +142,31 @@ impl OsuApiClient {
         }
         let mut guard = self.app_token.lock().await;
         if let Some(ref c) = *guard {
-            if c.expires_at > Utc::now() + Duration::seconds(60) {
+            if c.expires_at_secs > unix_now_secs() + 60 {
                 return Ok(c.token.clone());
             }
         }
         let res = self
             .http
-            .post("https://osu.ppy.sh/oauth/token")
-            .json(&serde_json::json!({
-                "client_id": self.client_id,
-                "client_secret": self.client_secret,
-                "grant_type": "client_credentials",
-                "scope": "public",
-            }))
-            .send()
+            .post_json(
+                "https://osu.ppy.sh/oauth/token",
+                None,
+                &serde_json::json!({
+                    "client_id": self.client_id,
+                    "client_secret": self.client_secret,
+                    "grant_type": "client_credentials",
+                    "scope": "public",
+                }),
+            )
             .await?;
-        if !res.status().is_success() {
-            bail!("osu! client_credentials failed: HTTP {}", res.status());
+        if !res.is_success() {
+            bail!("osu! client_credentials failed: HTTP {}", res.status);
         }
-        let tok: OsuTokenResponse = res.json().await?;
-        let expires_at = Utc::now() + Duration::seconds(tok.expires_in);
+        let tok: OsuTokenResponse = res.json()?;
+        let expires_at_secs = unix_now_secs() + tok.expires_in;
         *guard = Some(CachedToken {
             token: tok.access_token.clone(),
-            expires_at,
+            expires_at_secs,
         });
         Ok(tok.access_token)
     }
@@ -173,15 +179,12 @@ impl OsuApiClient {
         );
         let res = self
             .http
-            .get(url)
-            .bearer_auth(&token)
-            .header("x-api-version", "20240529")
-            .send()
+            .get(&url, Some(&token), &[("x-api-version", "20240529")])
             .await?;
-        if !res.status().is_success() {
-            bail!("osu! recent scores failed: HTTP {}", res.status());
+        if !res.is_success() {
+            bail!("osu! recent scores failed: HTTP {}", res.status);
         }
-        Ok(res.json().await?)
+        res.json()
     }
 
     /// Fetch a player's top mania scores (`scores/best`) for cold-start Elo seeding.
@@ -197,14 +200,11 @@ impl OsuApiClient {
         );
         let res = self
             .http
-            .get(url)
-            .bearer_auth(&token)
-            .header("x-api-version", "20240529")
-            .send()
+            .get(&url, Some(&token), &[("x-api-version", "20240529")])
             .await?;
-        if !res.status().is_success() {
-            bail!("osu! best scores failed: HTTP {}", res.status());
+        if !res.is_success() {
+            bail!("osu! best scores failed: HTTP {}", res.status);
         }
-        Ok(res.json().await?)
+        res.json()
     }
 }

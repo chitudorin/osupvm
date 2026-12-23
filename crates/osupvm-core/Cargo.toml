@@ -3,12 +3,15 @@ name = "osupvm-core"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Core Glicko-2+ rating engine, 4K/7K chart analyzer, and SQLite store for osuPvM"
+description = "Core Glicko-2+ rating engine, 4K/7K chart analyzer, and compact arena store for osuPvM"
+
+[features]
+default = ["parser"]
+parser = ["dep:rosu-pp"]
 
 [dependencies]
 anyhow = "1"
-chrono = { version = "0.4", features = ["serde"] }
-rosu-pp = "4"
-rusqlite = { version = "0.32", features = ["bundled"] }
+flate2 = "1"
+rosu-pp = { version = "4", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
