@@ -1556,30 +1556,91 @@ impl Db {
         };
         let min_r = min_rating as f32;
         let max_r = max_rating as f32;
+        if min_r > max_r {
+            return Ok(Vec::new());
+        }
         let start = idx_vec.partition_point(|&ri| self.rates[ri as usize].rating < min_r);
         let end = idx_vec.partition_point(|&ri| self.rates[ri as usize].rating <= max_r);
+        if start >= end {
+            return Ok(Vec::new());
+        }
 
-        let mut out = Vec::new();
-        for &ri_u32 in &idx_vec[start..end] {
-            let ri = ri_u32 as usize;
+        let slice = &idx_vec[start..end];
+        let center = (0.5 * (min_rating + max_rating)) as f32;
+        let mid = slice.partition_point(|&ri| self.rates[ri as usize].rating < center);
+
+        let matches_filters = |ri: usize| -> bool {
             let r = &self.rates[ri];
             if only_base_rate && r.rate_bp != 100 {
-                continue;
+                return false;
             }
             if let Some(sid) = skill_id {
                 if r.dominant_skill != sid {
-                    continue;
+                    return false;
                 }
             }
             if !excluded_mapsets.is_empty() {
                 let bsid = self.beatmaps[r.beatmap_idx as usize].beatmapset_id;
                 if excluded_mapsets.contains(&bsid) {
-                    continue;
+                    return false;
                 }
             }
-            out.push(self.materialize_map(ri));
-            if out.len() >= 200 {
-                break;
+            true
+        };
+
+        let next_left = |mut pos: Option<usize>| -> Option<usize> {
+            while let Some(idx) = pos {
+                if matches_filters(slice[idx] as usize) {
+                    return Some(idx);
+                }
+                pos = idx.checked_sub(1);
+            }
+            None
+        };
+        let next_right = |mut idx: usize| -> Option<usize> {
+            while idx < slice.len() {
+                if matches_filters(slice[idx] as usize) {
+                    return Some(idx);
+                }
+                idx += 1;
+            }
+            None
+        };
+
+        let mut left = next_left(mid.checked_sub(1));
+        let mut right = next_right(mid);
+        let mut prefer_left = true;
+        let mut out = Vec::with_capacity(200);
+
+        while out.len() < 200 {
+            match (left, right) {
+                (Some(li), Some(ri)) => {
+                    let dl = (center - self.rates[slice[li] as usize].rating).abs();
+                    let dr = (self.rates[slice[ri] as usize].rating - center).abs();
+                    let take_left = if (dl - dr).abs() <= 1e-4 {
+                        let choice = prefer_left;
+                        prefer_left = !prefer_left;
+                        choice
+                    } else {
+                        dl < dr
+                    };
+                    if take_left {
+                        out.push(self.materialize_map(slice[li] as usize));
+                        left = next_left(li.checked_sub(1));
+                    } else {
+                        out.push(self.materialize_map(slice[ri] as usize));
+                        right = next_right(ri + 1);
+                    }
+                }
+                (Some(li), None) => {
+                    out.push(self.materialize_map(slice[li] as usize));
+                    left = next_left(li.checked_sub(1));
+                }
+                (None, Some(ri)) => {
+                    out.push(self.materialize_map(slice[ri] as usize));
+                    right = next_right(ri + 1);
+                }
+                (None, None) => break,
             }
         }
         Ok(out)
@@ -2417,5 +2478,114 @@ mod tests {
         assert!(contains_ascii_ci("C18H27NO3", b"h27n"));
         assert!(!contains_ascii_ci("Altale", b"freedom"));
         assert!(contains_ascii_ci("Altale", b""));
+    }
+
+    fn make_test_map(id: i64, rating: f64) -> MapImportItem {
+        MapImportItem {
+            beatmap_id: id,
+            beatmapset_id: id,
+            rate: 1.0,
+            keys: 4,
+            artist: "Artist".into(),
+            title: format!("Map {id}"),
+            version: "4K".into(),
+            creator: "Mapper".into(),
+            od: 8.0,
+            bpm: 180.0,
+            length_sec: 120.0,
+            ln_ratio: 0.1,
+            stars: 4.0,
+            initial_rating: rating,
+            initial_rd: Some(120.0),
+            seed_rating: Some(rating),
+            dominant_skill: "Stream".into(),
+            skills: SkillVector::default(),
+            seed_source: "test".into(),
+        }
+    }
+
+    #[test]
+    fn find_candidate_maps_centers_on_window_midpoint_when_dense() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut items = Vec::with_capacity(603);
+        let mut id = 1_000_000i64;
+        for r in 1500..=1700 {
+            for _ in 0..3 {
+                items.push(make_test_map(id, r as f64));
+                id += 1;
+            }
+        }
+        db.upsert_maps(&items).unwrap();
+
+        let cands = db
+            .find_candidate_maps(4, 1505.0, 1695.0, None, &[], false)
+            .unwrap();
+        assert_eq!(cands.len(), 200);
+
+        let mean = cands.iter().map(|m| m.rating).sum::<f64>() / cands.len() as f64;
+        assert!(
+            (mean - 1600.0).abs() <= 2.0,
+            "expected mean near 1600.0, got {mean}"
+        );
+
+        let max_dist = cands
+            .iter()
+            .map(|m| (m.rating - 1600.0).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_dist < 40.0,
+            "expected max distance < 40.0, got {max_dist}"
+        );
+
+        let below = cands.iter().filter(|m| m.rating < 1600.0).count();
+        let above = cands.iter().filter(|m| m.rating > 1600.0).count();
+        assert!(below >= 80, "expected >= 80 maps below 1600, got {below}");
+        assert!(above >= 80, "expected >= 80 maps above 1600, got {above}");
+    }
+
+    #[test]
+    fn find_candidate_maps_handles_ties_and_edge_bounds() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut items = Vec::with_capacity(300);
+        let mut id = 2_000_000i64;
+        for _ in 0..150 {
+            items.push(make_test_map(id, 1599.0));
+            id += 1;
+        }
+        for _ in 0..150 {
+            items.push(make_test_map(id, 1601.0));
+            id += 1;
+        }
+        db.upsert_maps(&items).unwrap();
+
+        // Inverted range returns empty without panicking.
+        let inverted = db
+            .find_candidate_maps(4, 1700.0, 1500.0, None, &[], false)
+            .unwrap();
+        assert!(inverted.is_empty());
+
+        // Ties split evenly below and above center.
+        let tied = db
+            .find_candidate_maps(4, 1505.0, 1695.0, None, &[], false)
+            .unwrap();
+        assert_eq!(tied.len(), 200);
+        assert_eq!(tied.iter().filter(|m| (m.rating - 1599.0).abs() < 1e-3).count(), 100);
+        assert_eq!(tied.iter().filter(|m| (m.rating - 1601.0).abs() < 1e-3).count(), 100);
+
+        // Only maps above midpoint (mid == 0).
+        let above_only = db
+            .find_candidate_maps(4, 1400.0, 1650.0, None, &[], false)
+            .unwrap();
+        assert_eq!(above_only.len(), 200);
+        assert_eq!(above_only.iter().filter(|m| (m.rating - 1599.0).abs() < 1e-3).count(), 150);
+        assert_eq!(above_only.iter().filter(|m| (m.rating - 1601.0).abs() < 1e-3).count(), 50);
+
+        // Only maps below midpoint (mid == slice.len()).
+        let below_only = db
+            .find_candidate_maps(4, 1550.0, 1800.0, None, &[], false)
+            .unwrap();
+        assert_eq!(below_only.len(), 200);
+        assert_eq!(below_only.iter().filter(|m| (m.rating - 1601.0).abs() < 1e-3).count(), 150);
+        assert_eq!(below_only.iter().filter(|m| (m.rating - 1599.0).abs() < 1e-3).count(), 50);
     }
 }

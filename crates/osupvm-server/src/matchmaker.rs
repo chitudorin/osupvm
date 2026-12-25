@@ -77,7 +77,7 @@ pub async fn matchmake(
 
             let candidates = db.find_candidate_maps(
                 params.keys,
-                (target_rating - window).max(500.0),
+                target_rating - window,
                 target_rating + window,
                 use_skill,
                 use_excluded,
@@ -224,5 +224,86 @@ mod tests {
         .unwrap();
         assert_eq!(m.skill_focus.as_deref(), Some("Jack"));
         assert_eq!(map.dominant_skill, "Jack");
+    }
+
+    #[tokio::test]
+    async fn ranked_matchmake_picks_near_player_rating_in_dense_catalog() {
+        use osupvm_core::db::MapImportItem;
+        use osupvm_core::glicko2::SkillVector;
+
+        let mut db = Db::open_in_memory().unwrap();
+        let mut items = Vec::with_capacity(603);
+        let mut id = 3_000_000i64;
+        for r in 1500..=1700 {
+            for _ in 0..3 {
+                items.push(MapImportItem {
+                    beatmap_id: id,
+                    beatmapset_id: id,
+                    rate: 1.0,
+                    keys: 4,
+                    artist: "Artist".into(),
+                    title: format!("Dense {id}"),
+                    version: "4K".into(),
+                    creator: "Mapper".into(),
+                    od: 8.0,
+                    bpm: 180.0,
+                    length_sec: 120.0,
+                    ln_ratio: 0.1,
+                    stars: 4.0,
+                    initial_rating: r as f64,
+                    initial_rd: Some(120.0),
+                    seed_rating: Some(r as f64),
+                    dominant_skill: "Stream".into(),
+                    skills: SkillVector::default(),
+                    seed_source: "test".into(),
+                });
+                id += 1;
+            }
+        }
+        db.upsert_maps(&items).unwrap();
+        db.upsert_user(30, "DenseTester", "", "RO", 1600.0, 1600.0)
+            .unwrap();
+
+        let config = AppConfig {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            public_url: "http://localhost:8080".into(),
+            db_path: ":memory:".into(),
+            persist_local_db: false,
+            osu_client_id: String::new(),
+            osu_client_secret: String::new(),
+            osu_callback_url: "http://localhost:8080/api/auth/callback".into(),
+            session_secret: "test".into(),
+            admin_token: String::new(),
+            glicko_tau: 0.5,
+            dev_mode: true,
+        };
+        let state = Arc::new(AppState {
+            config,
+            db: RwLock::new(db),
+            cache: RwLock::new(LeaderboardCache::default()),
+            osu: OsuApiClient::new(String::new(), String::new(), String::new()),
+            firestore: None,
+        });
+
+        let (_m, map) = matchmake(
+            &state,
+            30,
+            QueueParams {
+                keys: 4,
+                mode: "RANKED".into(),
+                skill_focus: None,
+                target_acc: 95.0,
+                rating_offset: 0.0,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            (map.rating - 1600.0).abs() <= 40.0,
+            "expected matched map near 1600.0, got {}",
+            map.rating
+        );
     }
 }
