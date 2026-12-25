@@ -7,11 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Indexing mode: fetch (new maps) or recalculate (re-seed outdated maps)"
+        description: "Indexing mode: fetch (new maps), recalculate (re-seed outdated maps), or sync-status (backfill ranked/loved status)"
         type: choice
         options:
           - fetch
           - recalculate
+          - sync-status
         default: "fetch"
       status:
         description: "osu! beatmapset status filter (fetch mode)"
@@ -60,7 +61,7 @@ jobs:
           restore-keys: |
             indexer-${{ runner.os }}-
       - name: Fetch, analyze, and upload new 4K/7K maps
-        if: ${{ inputs.mode != 'recalculate' }}
+        if: ${{ inputs.mode == '' || inputs.mode == 'fetch' }}
         env:
           OSU_CLIENT_ID: ${{ secrets.OSU_CLIENT_ID }}
           OSU_CLIENT_SECRET: ${{ secrets.OSU_CLIENT_SECRET }}
@@ -91,4 +92,14 @@ jobs:
             --concurrency "${{ github.event.inputs.concurrency || '6' }}" \
             --maniascope-public auto \
             --calibrate-scores \
+            --api-url "$OSUPVM_API_URL"
+      - name: Sync ranked/loved status on live server
+        if: ${{ inputs.mode == 'sync-status' }}
+        env:
+          OSU_CLIENT_ID: ${{ secrets.OSU_CLIENT_ID }}
+          OSU_CLIENT_SECRET: ${{ secrets.OSU_CLIENT_SECRET }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          OSUPVM_API_URL: ${{ secrets.OSUPVM_API_URL }}
+        run: |
+          cargo run --release -p osupvm-indexer -- sync-status \
             --api-url "$OSUPVM_API_URL"

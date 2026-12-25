@@ -162,6 +162,22 @@ enum Command {
         #[arg(long, default_value = ".cache")]
         cache_dir: PathBuf,
     },
+    /// Sync osu! ranked/loved status for all beatmaps in SQLite or live server without re-downloading .osu files.
+    SyncStatus {
+        /// SQLite DB path to read/update directly
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Live osuPvM server base URL (e.g. https://osupvm.cloud.run) or /api/admin/maps/import URL
+        #[arg(long)]
+        api_url: Option<String>,
+        /// Bearer token for --api-url
+        #[arg(long, env = "ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: Option<String>,
+        #[arg(long, env = "OSU_CLIENT_ID")]
+        osu_client_id: String,
+        #[arg(long, env = "OSU_CLIENT_SECRET", hide_env_values = true)]
+        osu_client_secret: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -374,7 +390,8 @@ async fn fetch_batch_playcounts(
     ids: &[i64],
 ) -> HashMap<i64, (i64, i64, Option<bool>)> {
     let mut out = HashMap::new();
-    for chunk in ids.chunks(50) {
+    let total_chunks = (ids.len() + 49) / 50;
+    for (chunk_idx, chunk) in ids.chunks(50).enumerate() {
         let mut url = String::from("https://osu.ppy.sh/api/v2/beatmaps?");
         for (i, bid) in chunk.iter().enumerate() {
             if i > 0 {
@@ -382,24 +399,71 @@ async fn fetch_batch_playcounts(
             }
             url.push_str(&format!("ids[]={bid}"));
         }
-        if let Ok(resp) = http
-            .get(&url)
-            .bearer_auth(token)
-            .header("x-api-version", "20240529")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(parsed) = resp.json::<BatchBeatmapsResp>().await {
-                    for bm in parsed.beatmaps {
-                        let is_loved = (!bm.status.trim().is_empty())
-                            .then(|| is_loved_status(&bm.status));
-                        out.insert(bm.id, (bm.playcount, bm.passcount, is_loved));
+        for attempt in 0..4 {
+            match http
+                .get(&url)
+                .bearer_auth(token)
+                .header("x-api-version", "20240529")
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    if resp.status().is_success() {
+                        if let Ok(parsed) = resp.json::<BatchBeatmapsResp>().await {
+                            for bm in parsed.beatmaps {
+                                let is_loved = (!bm.status.trim().is_empty())
+                                    .then(|| is_loved_status(&bm.status));
+                                out.insert(bm.id, (bm.playcount, bm.passcount, is_loved));
+                            }
+                        }
+                        break;
+                    } else if (code == 429 || code >= 500) && attempt < 3 {
+                        let backoff_ms = 1500u64 * (1u64 << attempt);
+                        tracing::warn!(
+                            "Batch beatmaps chunk {}/{total_chunks} got HTTP {code}; backing off {backoff_ms}ms...",
+                            chunk_idx + 1
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    } else {
+                        tracing::warn!(
+                            "Batch beatmaps chunk {}/{total_chunks} failed with HTTP {code}",
+                            chunk_idx + 1
+                        );
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if attempt < 3 {
+                        let backoff_ms = 1500u64 * (1u64 << attempt);
+                        tracing::warn!(
+                            "Batch beatmaps chunk {}/{total_chunks} request error ({e}); backing off {backoff_ms}ms...",
+                            chunk_idx + 1
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    } else {
+                        tracing::warn!(
+                            "Batch beatmaps chunk {}/{total_chunks} failed: {e}",
+                            chunk_idx + 1
+                        );
+                        break;
                     }
                 }
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        if ids.len() > 200 && ((chunk_idx + 1) % 20 == 0 || chunk_idx + 1 == total_chunks) {
+            tracing::info!(
+                "Batch metadata progress: {}/{total_chunks} chunks ({}/{} beatmaps resolved)",
+                chunk_idx + 1,
+                out.len(),
+                ids.len()
+            );
+        }
+        if chunk_idx + 1 < total_chunks {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        }
     }
     out
 }
@@ -1102,9 +1166,112 @@ async fn main() -> Result<()> {
                 updated_items.len()
             );
         }
+
+        Command::SyncStatus {
+            db,
+            api_url,
+            admin_token,
+            osu_client_id,
+            osu_client_secret,
+        } => {
+            if db.is_none() && api_url.is_none() {
+                bail!("provide at least one of --db or --api-url");
+            }
+            let http = reqwest::Client::builder()
+                .user_agent("osuPvM-Indexer/0.2")
+                .timeout(std::time::Duration::from_secs(30))
+                .build()?;
+
+            let import_url = api_url.as_ref().map(|u| normalize_import_url(u));
+            let export_url = api_url.as_ref().map(|u| normalize_export_url(u));
+
+            let existing_rows: Vec<MapRow> = if let Some(ref db_path) = db {
+                let conn = Db::open(db_path)?;
+                conn.export_all_maps()?
+            } else {
+                let url = export_url.as_ref().unwrap();
+                let token = admin_token
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("--admin-token required for --api-url"))?;
+                tracing::info!("Exporting existing maps from {url}...");
+                http.get(url)
+                    .bearer_auth(token)
+                    .timeout(std::time::Duration::from_secs(120))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?
+            };
+
+            let mut unique_ids: Vec<i64> = existing_rows.iter().map(|r| r.beatmap_id).collect();
+            unique_ids.sort_unstable();
+            unique_ids.dedup();
+            tracing::info!(
+                "Syncing osu! ranked/loved status for {} unique beatmaps ({} map-rate rows)...",
+                unique_ids.len(),
+                existing_rows.len()
+            );
+            if unique_ids.is_empty() {
+                return Ok(());
+            }
+
+            let token = fetch_osu_app_token(&http, &osu_client_id, &osu_client_secret).await?;
+            let meta = fetch_batch_playcounts(&http, &token, &unique_ids).await;
+            let resolved_count = meta.len();
+            let loved_count = meta.values().filter(|v| v.2 == Some(true)).count();
+
+            let mut changed_items: Vec<MapImportItem> = Vec::new();
+            let mut changed_beatmaps = std::collections::HashSet::new();
+            for row in &existing_rows {
+                let Some(new_is_loved) = meta.get(&row.beatmap_id).and_then(|v| v.2) else {
+                    continue;
+                };
+                if new_is_loved != row.is_loved {
+                    changed_beatmaps.insert(row.beatmap_id);
+                    changed_items.push(map_row_to_import_item(row, new_is_loved));
+                }
+            }
+
+            tracing::info!(
+                "Status scan complete: resolved {resolved_count}/{} beatmaps ({loved_count} loved); updating {} beatmaps ({} map-rate rows)",
+                unique_ids.len(),
+                changed_beatmaps.len(),
+                changed_items.len()
+            );
+            if !changed_items.is_empty() {
+                deliver_items(&changed_items, db, import_url, admin_token).await?;
+            }
+            tracing::info!("SyncStatus complete.");
+        }
     }
 
     Ok(())
+}
+
+fn map_row_to_import_item(row: &MapRow, is_loved: bool) -> MapImportItem {
+    MapImportItem {
+        beatmap_id: row.beatmap_id,
+        beatmapset_id: row.beatmapset_id,
+        rate: row.rate,
+        keys: row.keys,
+        artist: row.artist.clone(),
+        title: row.title.clone(),
+        version: row.version.clone(),
+        creator: row.creator.clone(),
+        od: row.od,
+        bpm: row.bpm,
+        length_sec: row.length_sec,
+        ln_ratio: row.ln_ratio,
+        stars: row.stars,
+        initial_rating: row.rating,
+        initial_rd: Some(row.rd),
+        seed_rating: Some(row.seed_rating),
+        dominant_skill: row.dominant_skill.clone(),
+        skills: row.skills,
+        seed_source: row.seed_source.clone(),
+        is_loved,
+    }
 }
 
 #[derive(Deserialize)]
@@ -1283,5 +1450,54 @@ mod tests {
             normalize_export_url("https://osupvm.example.com/api/admin/maps/import"),
             "https://osupvm.example.com/api/admin/maps/export"
         );
+    }
+
+    #[test]
+    fn maps_row_to_import_item_preserving_fields() {
+        let row = MapRow {
+            beatmap_id: 12345,
+            beatmapset_id: 678,
+            rate: 1.1,
+            keys: 4,
+            artist: "Art".into(),
+            title: "Song".into(),
+            version: "4K Hard".into(),
+            creator: "Mapper".into(),
+            od: 8.5,
+            bpm: 198.0,
+            length_sec: 110.0,
+            ln_ratio: 0.2,
+            stars: 5.1,
+            dominant_skill: "Stream".into(),
+            skills: SkillVector {
+                stream: 0.8,
+                ..SkillVector::default()
+            },
+            seed_source: "ms-calc-v2".into(),
+            rating: 1620.0,
+            seed_rating: 1580.0,
+            rd: 105.0,
+            sigma: 0.06,
+            wins: 3,
+            matches_played: 5,
+            letter_rank: "S+".into(),
+            is_loved: false,
+        };
+        let item = map_row_to_import_item(&row, true);
+        assert_eq!(item.beatmap_id, 12345);
+        assert_eq!(item.beatmapset_id, 678);
+        assert!((item.rate - 1.1).abs() < 1e-6);
+        assert_eq!(item.keys, 4);
+        assert_eq!(item.artist, "Art");
+        assert_eq!(item.title, "Song");
+        assert_eq!(item.version, "4K Hard");
+        assert_eq!(item.creator, "Mapper");
+        assert!((item.initial_rating - 1620.0).abs() < 1e-6);
+        assert_eq!(item.initial_rd, Some(105.0));
+        assert_eq!(item.seed_rating, Some(1580.0));
+        assert_eq!(item.dominant_skill, "Stream");
+        assert!((item.skills.stream - 0.8).abs() < 1e-6);
+        assert_eq!(item.seed_source, "ms-calc-v2");
+        assert!(item.is_loved);
     }
 }
