@@ -74,13 +74,14 @@ export function queueRanked(keys) {
   });
 }
 
-export function queuePractice({ keys, skill, target_acc }) {
+export function queuePractice({ keys, skill, target_acc, pp_mode = false }) {
   return request('/api/match/practice', {
     method: 'POST',
     body: {
       keys: Number(keys),
       skill,
       target_acc: Number(target_acc),
+      pp_mode: Boolean(pp_mode),
     },
   });
 }

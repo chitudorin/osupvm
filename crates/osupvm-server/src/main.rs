@@ -113,13 +113,13 @@ async fn static_fallback(req: Request<Body>) -> Response {
         "/js/api.js" => serve_embedded_asset(
             &req,
             "application/javascript; charset=utf-8",
-            "\"api-v2\"",
+            "\"api-v3\"",
             assets::API_JS_GZ,
         ),
         "/js/app.js" => serve_embedded_asset(
             &req,
             "application/javascript; charset=utf-8",
-            "\"app-v2\"",
+            "\"app-v3\"",
             assets::APP_JS_GZ,
         ),
         "/js/charts.js" => serve_embedded_asset(

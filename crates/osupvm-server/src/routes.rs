@@ -502,6 +502,7 @@ async fn post_queue(
             skill_focus: None,
             target_acc: 95.0,
             rating_offset: 0.0,
+            pp_mode: false,
         },
     )
     .await
@@ -526,6 +527,8 @@ struct PracticeReq {
     keys: u8,
     skill: Option<String>,
     target_acc: Option<f64>,
+    #[serde(default)]
+    pp_mode: bool,
 }
 
 async fn post_practice(
@@ -560,6 +563,7 @@ async fn post_practice(
             skill_focus: body.skill,
             target_acc,
             rating_offset,
+            pp_mode: body.pp_mode,
         },
     )
     .await

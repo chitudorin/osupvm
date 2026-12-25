@@ -68,6 +68,8 @@ pub struct MapRow {
     pub wins: i64,
     pub matches_played: i64,
     pub letter_rank: String,
+    #[serde(default)]
+    pub is_loved: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +134,8 @@ pub struct MapImportItem {
     #[serde(default)]
     pub skills: SkillVector,
     pub seed_source: String,
+    #[serde(default)]
+    pub is_loved: bool,
 }
 
 // ============================================================================
@@ -297,6 +301,7 @@ struct BeatmapMeta {
     ln_ratio_x1000: u16,
     od_x10: u8,
     keys: u8,
+    is_loved: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -591,7 +596,7 @@ impl Db {
             w_u16(&mut raw, bm.base_len_x10);
             w_u16(&mut raw, bm.ln_ratio_x1000);
             w_u8(&mut raw, bm.od_x10);
-            w_u8(&mut raw, bm.keys);
+            w_u8(&mut raw, (bm.keys & 0x7f) | if bm.is_loved { 0x80 } else { 0 });
             w_u32(&mut raw, bm.first_rate);
         }
         w_u32(&mut raw, self.rates.len() as u32);
@@ -715,7 +720,9 @@ impl Db {
             let base_len_x10 = r.u16()?;
             let ln_ratio_x1000 = r.u16()?;
             let od_x10 = r.u8()?;
-            let keys = r.u8()?;
+            let keys_raw = r.u8()?;
+            let is_loved = (keys_raw & 0x80) != 0;
+            let keys = keys_raw & 0x7f;
             let first_rate = r.u32()?;
             let (artist_off, artist_len) = self.text.push(&artist);
             let (title_off, title_len) = self.text.push(&title);
@@ -739,6 +746,7 @@ impl Db {
                 ln_ratio_x1000,
                 od_x10,
                 keys,
+                is_loved,
             });
             self.beatmap_by_id.insert(beatmap_id, idx);
             let shard = (beatmap_id.unsigned_abs() % (NUM_SHARDS as u64)) as usize;
@@ -955,6 +963,7 @@ impl Db {
             wins: r.wins as i64,
             matches_played: mp,
             letter_rank: letter_rank(rating, mp, RANKED_MAP_THRESHOLD).to_string(),
+            is_loved: bm.is_loved,
         }
     }
 
@@ -1233,6 +1242,7 @@ impl Db {
                 bm.base_bpm_x10 = base_bpm_x10;
                 bm.base_len_x10 = base_len_x10;
                 bm.ln_ratio_x1000 = ln_ratio_x1000;
+                bm.is_loved = m.is_loved;
                 existing_bi
             } else {
                 let (artist_off, artist_len) = self.text.push(&m.artist);
@@ -1257,6 +1267,7 @@ impl Db {
                     ln_ratio_x1000,
                     od_x10,
                     keys: m.keys,
+                    is_loved: m.is_loved,
                 });
                 self.beatmap_by_id.insert(m.beatmap_id, idx);
                 let shard = (m.beatmap_id.unsigned_abs() % (NUM_SHARDS as u64)) as usize;
@@ -1373,6 +1384,7 @@ impl Db {
                 bm.base_bpm_x10 = base_bpm_x10;
                 bm.base_len_x10 = base_len_x10;
                 bm.ln_ratio_x1000 = ln_ratio_x1000;
+                bm.is_loved = m.is_loved;
                 if let Some((o, l)) = artist_span {
                     bm.artist_off = o;
                     bm.artist_len = l;
@@ -1413,6 +1425,7 @@ impl Db {
                     ln_ratio_x1000,
                     od_x10,
                     keys: m.keys,
+                    is_loved: m.is_loved,
                 });
                 self.beatmap_by_id.insert(m.beatmap_id, idx);
                 let shard = (m.beatmap_id.unsigned_abs() % (NUM_SHARDS as u64)) as usize;
@@ -1547,6 +1560,7 @@ impl Db {
         skill_focus: Option<&str>,
         excluded_mapsets: &[i64],
         only_base_rate: bool,
+        exclude_loved: bool,
     ) -> Result<Vec<MapRow>> {
         let skill_id = skill_filter_to_id(skill_focus);
         let idx_vec = if keys == 7 {
@@ -1572,6 +1586,9 @@ impl Db {
         let matches_filters = |ri: usize| -> bool {
             let r = &self.rates[ri];
             if only_base_rate && r.rate_bp != 100 {
+                return false;
+            }
+            if exclude_loved && self.beatmaps[r.beatmap_idx as usize].is_loved {
                 return false;
             }
             if let Some(sid) = skill_id {
@@ -2210,6 +2227,7 @@ impl Db {
                     dominant_skill: dom.into(),
                     skills: sk,
                     seed_source: "demo-seed".into(),
+                    is_loved: false,
                 });
             }
         }
@@ -2239,7 +2257,7 @@ mod tests {
         let ladder = db.get_user_ladder(12345, 4).unwrap().unwrap();
         assert_eq!(ladder.rating, 1500.0);
         let cands = db
-            .find_candidate_maps(4, 1200.0, 1800.0, None, &[], false)
+            .find_candidate_maps(4, 1200.0, 1800.0, None, &[], false, false)
             .unwrap();
         assert!(!cands.is_empty());
     }
@@ -2355,6 +2373,7 @@ mod tests {
                 ..SkillVector::default()
             },
             seed_source: "ms-calc-v2+xdc1".into(),
+            is_loved: false,
         };
         db.upsert_maps(std::slice::from_ref(&item)).unwrap();
         let row = db.get_map(4242, 1.0).unwrap().unwrap();
@@ -2423,6 +2442,7 @@ mod tests {
         });
         let legacy_row: MapRow = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(legacy_row.seed_rating, 0.0);
+        assert!(!legacy_row.is_loved);
     }
 
     #[test]
@@ -2433,6 +2453,10 @@ mod tests {
         {
             let mut db = Db::open(&path).unwrap();
             db.seed_demo_catalog().unwrap();
+            let mut loved_map = make_test_map(9_999_001, 1500.0);
+            loved_map.is_loved = true;
+            let ranked_map = make_test_map(9_999_002, 1500.0);
+            db.upsert_maps(&[loved_map, ranked_map]).unwrap();
             db.upsert_user(77, "PersistUser", "https://a.test/u.png", "RO", 1450.0, 1300.0)
                 .unwrap();
             let m = db
@@ -2454,7 +2478,9 @@ mod tests {
         }
         {
             let db = Db::open(&path).unwrap();
-            assert_eq!(db.map_count().unwrap(), 84);
+            assert_eq!(db.map_count().unwrap(), 86);
+            assert!(db.get_map(9_999_001, 1.0).unwrap().unwrap().is_loved);
+            assert!(!db.get_map(9_999_002, 1.0).unwrap().unwrap().is_loved);
             let lad = db.get_user_ladder(77, 4).unwrap().unwrap();
             assert!((lad.rating - 1468.5).abs() < 1e-4);
             assert_eq!(lad.wins, 1);
@@ -2501,7 +2527,32 @@ mod tests {
             dominant_skill: "Stream".into(),
             skills: SkillVector::default(),
             seed_source: "test".into(),
+            is_loved: false,
         }
+    }
+
+    #[test]
+    fn find_candidate_maps_filters_base_rate_and_loved() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut loved_1x = make_test_map(5001, 1600.0);
+        loved_1x.is_loved = true;
+        let mut ranked_12x = make_test_map(5002, 1600.0);
+        ranked_12x.rate = 1.2;
+        let ranked_1x = make_test_map(5003, 1600.0);
+        db.upsert_maps(&[loved_1x, ranked_12x, ranked_1x]).unwrap();
+
+        let all = db
+            .find_candidate_maps(4, 1500.0, 1700.0, None, &[], false, false)
+            .unwrap();
+        assert_eq!(all.len(), 3);
+
+        let pp_only = db
+            .find_candidate_maps(4, 1500.0, 1700.0, None, &[], true, true)
+            .unwrap();
+        assert_eq!(pp_only.len(), 1);
+        assert_eq!(pp_only[0].beatmap_id, 5003);
+        assert!((pp_only[0].rate - 1.0).abs() < 1e-6);
+        assert!(!pp_only[0].is_loved);
     }
 
     #[test]
@@ -2518,7 +2569,7 @@ mod tests {
         db.upsert_maps(&items).unwrap();
 
         let cands = db
-            .find_candidate_maps(4, 1505.0, 1695.0, None, &[], false)
+            .find_candidate_maps(4, 1505.0, 1695.0, None, &[], false, false)
             .unwrap();
         assert_eq!(cands.len(), 200);
 
@@ -2560,13 +2611,13 @@ mod tests {
 
         // Inverted range returns empty without panicking.
         let inverted = db
-            .find_candidate_maps(4, 1700.0, 1500.0, None, &[], false)
+            .find_candidate_maps(4, 1700.0, 1500.0, None, &[], false, false)
             .unwrap();
         assert!(inverted.is_empty());
 
         // Ties split evenly below and above center.
         let tied = db
-            .find_candidate_maps(4, 1505.0, 1695.0, None, &[], false)
+            .find_candidate_maps(4, 1505.0, 1695.0, None, &[], false, false)
             .unwrap();
         assert_eq!(tied.len(), 200);
         assert_eq!(tied.iter().filter(|m| (m.rating - 1599.0).abs() < 1e-3).count(), 100);
@@ -2574,7 +2625,7 @@ mod tests {
 
         // Only maps above midpoint (mid == 0).
         let above_only = db
-            .find_candidate_maps(4, 1400.0, 1650.0, None, &[], false)
+            .find_candidate_maps(4, 1400.0, 1650.0, None, &[], false, false)
             .unwrap();
         assert_eq!(above_only.len(), 200);
         assert_eq!(above_only.iter().filter(|m| (m.rating - 1599.0).abs() < 1e-3).count(), 150);
@@ -2582,7 +2633,7 @@ mod tests {
 
         // Only maps below midpoint (mid == slice.len()).
         let below_only = db
-            .find_candidate_maps(4, 1550.0, 1800.0, None, &[], false)
+            .find_candidate_maps(4, 1550.0, 1800.0, None, &[], false, false)
             .unwrap();
         assert_eq!(below_only.len(), 200);
         assert_eq!(below_only.iter().filter(|m| (m.rating - 1601.0).abs() < 1e-3).count(), 150);

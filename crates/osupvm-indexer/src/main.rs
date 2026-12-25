@@ -194,6 +194,8 @@ struct ExternalRatingEntry {
     skills: Option<SkillVector>,
     #[serde(default = "default_source")]
     seed_source: String,
+    #[serde(default)]
+    is_loved: bool,
 }
 
 fn default_od() -> f64 { 8.0 }
@@ -218,6 +220,8 @@ struct OsuSet {
     artist: String,
     title: String,
     creator: String,
+    #[serde(default)]
+    status: String,
     beatmaps: Vec<OsuBeatmap>,
 }
 
@@ -228,6 +232,8 @@ struct OsuBeatmap {
     cs: f64,
     total_length: f64,
     version: String,
+    #[serde(default)]
+    status: String,
     #[serde(default)]
     difficulty_rating: f64,
     #[serde(default)]
@@ -245,6 +251,8 @@ struct BatchBeatmapsResp {
 #[derive(Deserialize)]
 struct BatchBeatmapStats {
     id: i64,
+    #[serde(default)]
+    status: String,
     #[serde(default)]
     playcount: i64,
     #[serde(default)]
@@ -355,11 +363,16 @@ async fn fetch_beatmap_scores_hint(
     None
 }
 
+fn is_loved_status(status: &str) -> bool {
+    let s = status.trim();
+    !s.is_empty() && !s.eq_ignore_ascii_case("ranked") && !s.eq_ignore_ascii_case("approved")
+}
+
 async fn fetch_batch_playcounts(
     http: &reqwest::Client,
     token: &str,
     ids: &[i64],
-) -> HashMap<i64, (i64, i64)> {
+) -> HashMap<i64, (i64, i64, Option<bool>)> {
     let mut out = HashMap::new();
     for chunk in ids.chunks(50) {
         let mut url = String::from("https://osu.ppy.sh/api/v2/beatmaps?");
@@ -379,7 +392,9 @@ async fn fetch_batch_playcounts(
             if resp.status().is_success() {
                 if let Ok(parsed) = resp.json::<BatchBeatmapsResp>().await {
                     for bm in parsed.beatmaps {
-                        out.insert(bm.id, (bm.playcount, bm.passcount));
+                        let is_loved = (!bm.status.trim().is_empty())
+                            .then(|| is_loved_status(&bm.status));
+                        out.insert(bm.id, (bm.playcount, bm.passcount, is_loved));
                     }
                 }
             }
@@ -523,7 +538,7 @@ async fn main() -> Result<()> {
             let access_token = fetch_osu_app_token(&http, &osu_client_id, &osu_client_secret).await?;
 
             // Collect candidate beatmaps across pages first (deduped + skip already indexed)
-            let mut candidates: Vec<(i64, i64, String, String, String, String, f64, i64, i64)> = Vec::new();
+            let mut candidates: Vec<(i64, i64, String, String, String, String, f64, i64, i64, bool)> = Vec::new();
             let mut seen_ids = existing_ids;
             let mut cursor: Option<String> = None;
             for page in 0..pages {
@@ -568,6 +583,12 @@ async fn main() -> Result<()> {
                         if !seen_ids.insert(bm.id) {
                             continue;
                         }
+                        let raw_status = if !bm.status.trim().is_empty() {
+                            &bm.status
+                        } else {
+                            &set.status
+                        };
+                        let is_loved = is_loved_status(raw_status);
                         candidates.push((
                             bm.id,
                             set.id,
@@ -578,6 +599,7 @@ async fn main() -> Result<()> {
                             bm.difficulty_rating,
                             bm.playcount,
                             bm.passcount,
+                            is_loved,
                         ));
                         if max_maps > 0 && candidates.len() >= max_maps {
                             break;
@@ -620,7 +642,7 @@ async fn main() -> Result<()> {
             let emp_spawn = empirical_store.clone();
             let token_spawn = Arc::new(access_token);
             tokio::spawn(async move {
-                for (bid, bsid, artist, title, version, creator, official_sr, playcount, passcount) in candidates {
+                for (bid, bsid, artist, title, version, creator, official_sr, playcount, passcount, is_loved) in candidates {
                     let Ok(permit) = sem.clone().acquire_owned().await else {
                         break;
                     };
@@ -678,7 +700,9 @@ async fn main() -> Result<()> {
                                                     if !creator.is_empty() {
                                                         sr.creator = creator.clone();
                                                     }
-                                                    out.push(sr.into_import_item(bid, bsid));
+                                                    let mut item = sr.into_import_item(bid, bsid);
+                                                    item.is_loved = is_loved;
+                                                    out.push(item);
                                                 }
                                             }
                                         }
@@ -788,6 +812,7 @@ async fn main() -> Result<()> {
                     dominant_skill: dominant,
                     skills,
                     seed_source: e.seed_source,
+                    is_loved: e.is_loved,
                 });
             }
             tracing::info!("Parsed {} external rating entries", items.len());
@@ -898,7 +923,7 @@ async fn main() -> Result<()> {
                 None
             };
 
-            let playcounts: Arc<HashMap<i64, (i64, i64)>> = if let Some(ref tok) = osu_token {
+            let playcounts: Arc<HashMap<i64, (i64, i64, Option<bool>)>> = if let Some(ref tok) = osu_token {
                 let unseen_ids: Vec<i64> = work
                     .iter()
                     .map(|(bid, _)| *bid)
@@ -988,9 +1013,10 @@ async fn main() -> Result<()> {
                                     || e.mbr.contains_key(&bid)
                                     || e.direct_elo.contains_key(&bid)
                             });
+                            let fetched_is_loved = pc_c.get(&bid).and_then(|v| v.2);
                             let live_hint = if !in_msp {
                                 if let Some(ref tok) = tok_c {
-                                    let (pc, passc) = pc_c.get(&bid).copied().unwrap_or((0, 0));
+                                    let (pc, passc, _) = pc_c.get(&bid).copied().unwrap_or((0, 0, None));
                                     fetch_beatmap_scores_hint(&http_c, tok, bid, pc, passc).await
                                 } else {
                                     None
@@ -1015,6 +1041,8 @@ async fn main() -> Result<()> {
                                 for sr in seeded {
                                     let bsid = sample_meta.map_or(bid, |m| m.beatmapset_id);
                                     let mut item = sr.into_import_item(bid, bsid);
+                                    item.is_loved = fetched_is_loved
+                                        .unwrap_or_else(|| sample_meta.map_or(false, |m| m.is_loved));
                                     if let Some(meta) = sample_meta {
                                         if item.artist.is_empty() {
                                             item.artist = meta.artist.clone();
@@ -1233,6 +1261,16 @@ mod tests {
         assert_eq!(normalize_osu_status("RANKED").unwrap(), "ranked");
         assert_eq!(normalize_osu_status(" loved ").unwrap(), "loved");
         assert!(normalize_osu_status("graveyard").is_err());
+    }
+
+    #[test]
+    fn classifies_loved_status() {
+        assert!(!is_loved_status("ranked"));
+        assert!(!is_loved_status("RANKED"));
+        assert!(!is_loved_status("approved"));
+        assert!(!is_loved_status(""));
+        assert!(is_loved_status("loved"));
+        assert!(is_loved_status(" Loved "));
     }
 
     #[test]

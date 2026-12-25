@@ -23,7 +23,6 @@ const state = {
   // Active match & post-match
   ongoing: null, // { match, map, remaining_sec, expected_win_prob }
   lastResult: null, // { match_row, map, rating_delta, new_rating, message }
-  autoPollEnabled: false,
   resignArmed: false,
   demoSimAcc: 96.2,
   demoSimPassed: true,
@@ -32,6 +31,7 @@ const state = {
   practice: {
     skill: 'All',
     target_acc: 95.0,
+    pp_mode: false,
   },
 
   // Leaderboards view
@@ -52,7 +52,6 @@ const state = {
 };
 
 let timerInterval = null;
-let autoPollInterval = null;
 let mapsSearchTimer = null;
 
 // ============================================================================
@@ -190,10 +189,6 @@ function clearMatchIntervals() {
   if (timerInterval) {
     clearInterval(timerInterval);
     timerInterval = null;
-  }
-  if (autoPollInterval) {
-    clearInterval(autoPollInterval);
-    autoPollInterval = null;
   }
 }
 
@@ -388,7 +383,6 @@ async function handleLogout() {
     state.ladder7k = null;
     state.ongoing = null;
     state.lastResult = null;
-    state.autoPollEnabled = false;
     renderHeaderAuth();
     showToast('Signed out.', 'info');
     await loadAndRenderRoute();
@@ -423,6 +417,7 @@ async function handleQueuePractice(customParams = null) {
       keys: state.keys,
       skill: state.practice.skill,
       target_acc: state.practice.target_acc,
+      pp_mode: Boolean(state.practice.pp_mode),
     };
     const res = await api.queuePractice(params);
     state.ongoing = {
@@ -431,7 +426,7 @@ async function handleQueuePractice(customParams = null) {
       remaining_sec: Number(res.remaining_sec ?? 600),
       expected_win_prob: res.expected_win_prob ?? null,
     };
-    showToast(`Practice ${params.keys}K match started (${params.skill}).`, 'success');
+    showToast(`Practice ${params.keys}K match started (${params.skill}${params.pp_mode ? ' · PP Mode' : ''}).`, 'success');
     renderPlayView();
   } catch (err) {
     showToast(err.message, 'error');
@@ -456,7 +451,6 @@ async function handleSubmitScore(payload = {}, silent = false) {
     }
 
     clearMatchIntervals();
-    state.autoPollEnabled = false;
     state.resignArmed = false;
 
     const matchRow = res.match_row;
@@ -497,7 +491,6 @@ async function handleResign() {
   }
   try {
     clearMatchIntervals();
-    state.autoPollEnabled = false;
     state.resignArmed = false;
     const res = await api.resignMatch();
     const matchRow = res.match_row;
@@ -770,6 +763,13 @@ function renderPlayLobby(main) {
         </div>
 
         <div>
+          <label class="toggle-label" title="Only queue osu! Ranked maps at 1.0x rate so scores award osu! pp in osu!lazer (excludes custom rates and Loved maps)">
+            <input type="checkbox" id="practice-pp-mode" ${state.practice.pp_mode ? 'checked' : ''} />
+            <span>PP Mode (1.0x Ranked only)</span>
+          </label>
+        </div>
+
+        <div>
           <button type="button" class="btn btn-secondary btn-lg" id="btn-queue-practice">
             Start Practice (${state.keys}K)
           </button>
@@ -793,6 +793,11 @@ function renderPlayLobby(main) {
   accSlider.addEventListener('input', () => {
     state.practice.target_acc = Number(accSlider.value);
     accVal.textContent = `${state.practice.target_acc.toFixed(1)}%`;
+  });
+
+  const ppToggle = document.getElementById('practice-pp-mode');
+  ppToggle.addEventListener('change', () => {
+    state.practice.pp_mode = ppToggle.checked;
   });
 }
 
@@ -914,11 +919,6 @@ function renderActiveMatch(main) {
       <div class="match-controls">
         <div class="match-controls-left">
           <button type="button" class="btn btn-win" id="btn-check-score">Check Lazer Score</button>
-          <label class="toggle-label" title="Poll osu! API v2 every 12 seconds for a new qualifying lazer play">
-            <input type="checkbox" id="toggle-auto-poll" ${state.autoPollEnabled ? 'checked' : ''} />
-            <span>Auto-detect (12s)</span>
-            <span class="mono text-xs c-accent" id="auto-poll-status">${state.autoPollEnabled ? 'ON' : ''}</span>
-          </label>
         </div>
 
         <div class="match-controls-right">
@@ -959,14 +959,6 @@ function renderActiveMatch(main) {
     });
   }
 
-  const autoToggle = document.getElementById('toggle-auto-poll');
-  autoToggle.addEventListener('change', () => {
-    state.autoPollEnabled = autoToggle.checked;
-    const statusEl = document.getElementById('auto-poll-status');
-    if (statusEl) statusEl.textContent = state.autoPollEnabled ? 'ON' : '';
-    syncAutoPollInterval();
-  });
-
   if (state.devMode) {
     const simAccInput = document.getElementById('dev-sim-acc');
     const simPassInput = document.getElementById('dev-sim-passed');
@@ -1003,24 +995,6 @@ function renderActiveMatch(main) {
       }
     }
   }, 1000);
-
-  syncAutoPollInterval();
-}
-
-function syncAutoPollInterval() {
-  if (autoPollInterval) {
-    clearInterval(autoPollInterval);
-    autoPollInterval = null;
-  }
-  if (!state.autoPollEnabled || !state.ongoing) return;
-  autoPollInterval = setInterval(() => {
-    if (!state.ongoing || state.route !== 'play') {
-      clearInterval(autoPollInterval);
-      autoPollInterval = null;
-      return;
-    }
-    handleSubmitScore({}, true);
-  }, 12000);
 }
 
 function renderPostMatch(main) {
@@ -1628,7 +1602,7 @@ function renderGuideView() {
     <article class="faq-entry">
       <h2>1. How does playing work?</h2>
       <p>Sign in with osu! OAuth2, draw a beatmap and rate pair, open the chart in <strong>osu!lazer</strong> via <code>osu://b/</code>, and finish the play within the <strong>10:00 timer</strong>.</p>
-      <p>No desktop companion app is required. When you click <em>Check Lazer Score</em> (or enable 12s auto-detect), the server verifies your play directly through osu! API v2.</p>
+      <p>No desktop companion app is required. When you click <em>Check Lazer Score</em>, the server verifies your play directly through osu! API v2.</p>
     </article>
 
     <hr class="section-hr-subtle" />
@@ -1651,7 +1625,7 @@ function renderGuideView() {
     <article class="faq-entry">
       <h2>3. Ranked vs. Practice</h2>
       <p>In <strong>Ranked</strong>, both player and map ratings update using continuous Glicko-2+ centered at <strong>95.0%</strong> accuracy: higher accuracy earns a stronger win, while a passing near-miss below 95.0% softens the rating loss compared to failing or resigning.</p>
-      <p>In <strong>Practice</strong>, ratings never change. Pick any skillset (or <code>All</code>) and a target accuracy slider between <code>92%</code> and <code>99%</code>; the matchmaker automatically scales chart difficulty to match the chosen accuracy goal.</p>
+      <p>In <strong>Practice</strong>, ratings never change. Pick any skillset (or <code>All</code>) and a target accuracy slider between <code>92%</code> and <code>99%</code>; the matchmaker automatically scales chart difficulty to match the chosen accuracy goal. Toggle <strong>PP Mode</strong> to restrict Practice to <code>1.0x</code> osu! Ranked maps only.</p>
     </article>
 
     <hr class="section-hr-subtle" />

@@ -234,6 +234,9 @@ pub fn encode_shard_b2(rows: &[MapRow]) -> Result<Vec<u8>> {
             if int_seed {
                 flags |= 1 << 5;
             }
+            if rm.is_loved {
+                flags |= 1 << 6;
+            }
             raw.push(flags);
 
             let rate_bp = (rm.rate * 100.0).round().clamp(1.0, 255.0) as u8;
@@ -331,6 +334,7 @@ pub fn decode_shard_b2(data: &[u8]) -> Result<Vec<MapRow>> {
             let int_rating = (flags & (1 << 3)) != 0;
             let int_rd = (flags & (1 << 4)) != 0;
             let int_seed = (flags & (1 << 5)) != 0;
+            let is_loved = (flags & (1 << 6)) != 0;
 
             let rate_bp = r.u8()?;
             let rate = (rate_bp as f64) / 100.0;
@@ -407,6 +411,7 @@ pub fn decode_shard_b2(data: &[u8]) -> Result<Vec<MapRow>> {
                 wins,
                 matches_played: mp,
                 letter_rank: letter_rank(rating, mp, RANKED_MAP_THRESHOLD).to_string(),
+                is_loved,
             });
         }
     }
@@ -1171,6 +1176,7 @@ mod tests {
                 cloned.version = format!("{}K Diff {}", r.keys, seq % 40);
                 cloned.rating = 1100.0 + ((seq * 73) % 1100) as f64;
                 cloned.seed_rating = cloned.rating;
+                cloned.is_loved = (seq % 13) == 0;
                 rows.push(cloned);
                 seq += 1;
                 if rows.len() >= 600 {
@@ -1196,6 +1202,14 @@ mod tests {
         assert_eq!(decoded_b2[0].beatmap_id, rows[0].beatmap_id);
         assert_eq!(decoded_b2[0].title, rows[0].title);
         assert!((decoded_b2[599].rating - rows[599].rating).abs() < 1e-4);
+        assert_eq!(
+            decoded_b2.iter().find(|r| r.beatmap_id == rows[0].beatmap_id).unwrap().is_loved,
+            true
+        );
+        assert_eq!(
+            decoded_b2.iter().find(|r| r.beatmap_id == rows[1].beatmap_id).unwrap().is_loved,
+            false
+        );
 
         // Legacy fallbacks still work
         let decoded_gz = decode_shard_payload(&legacy_gz_b64).unwrap();

@@ -13,6 +13,7 @@ pub struct QueueParams {
     pub skill_focus: Option<String>,
     pub target_acc: f64,
     pub rating_offset: f64,
+    pub pp_mode: bool,
 }
 
 fn random_index(len: usize) -> usize {
@@ -56,8 +57,9 @@ pub async fn matchmake(
         };
 
         let target_rating = (ladder.rating + params.rating_offset).clamp(500.0, 2800.0);
+        let strict_pp = params.mode == "PRACTICE" && params.pp_mode;
         // Low-rated players in Ranked start on comfortable 1.0x charts before ramping custom rates
-        let only_base_rate = params.mode == "RANKED" && ladder.rating < 1100.0;
+        let only_base_rate = strict_pp || (params.mode == "RANKED" && ladder.rating < 1100.0);
 
         let mut window = 95.0;
         let mut picked: Option<MapRow> = None;
@@ -73,7 +75,12 @@ pub async fn matchmake(
             } else {
                 None
             };
-            let use_base_only = only_base_rate && attempt < 4;
+            let use_base_only = if strict_pp {
+                true
+            } else {
+                only_base_rate && attempt < 4
+            };
+            let use_exclude_loved = strict_pp;
 
             let candidates = db.find_candidate_maps(
                 params.keys,
@@ -82,6 +89,7 @@ pub async fn matchmake(
                 use_skill,
                 use_excluded,
                 use_base_only,
+                use_exclude_loved,
             )?;
 
             if !candidates.is_empty() {
@@ -93,10 +101,17 @@ pub async fn matchmake(
         }
 
         let map = picked.ok_or_else(|| {
-            anyhow!(
-                "No {}K maps available in the database yet. Seed maps with osupvm-indexer.",
-                params.keys
-            )
+            if strict_pp {
+                anyhow!(
+                    "No pp-eligible 1.0x Ranked {}K maps found in the database yet.",
+                    params.keys
+                )
+            } else {
+                anyhow!(
+                    "No {}K maps available in the database yet. Seed maps with osupvm-indexer.",
+                    params.keys
+                )
+            }
         })?;
 
         let match_row = db.create_match(
@@ -168,6 +183,7 @@ mod tests {
                 skill_focus: Some("All".into()),
                 target_acc: 98.0,
                 rating_offset: target_acc_to_rating_offset(98.0),
+                pp_mode: false,
             },
         )
         .await
@@ -188,6 +204,7 @@ mod tests {
                 skill_focus: Some("All".into()),
                 target_acc: 95.0,
                 rating_offset: target_acc_to_rating_offset(95.0),
+                pp_mode: false,
             },
         )
         .await
@@ -218,6 +235,7 @@ mod tests {
                 skill_focus: Some("Jack".into()),
                 target_acc: 95.0,
                 rating_offset: target_acc_to_rating_offset(95.0),
+                pp_mode: false,
             },
         )
         .await
@@ -256,6 +274,7 @@ mod tests {
                     dominant_skill: "Stream".into(),
                     skills: SkillVector::default(),
                     seed_source: "test".into(),
+                    is_loved: false,
                 });
                 id += 1;
             }
@@ -295,6 +314,7 @@ mod tests {
                 skill_focus: None,
                 target_acc: 95.0,
                 rating_offset: 0.0,
+                pp_mode: false,
             },
         )
         .await
@@ -305,5 +325,87 @@ mod tests {
             "expected matched map near 1600.0, got {}",
             map.rating
         );
+    }
+
+    #[tokio::test]
+    async fn practice_pp_mode_only_picks_ranked_1x_maps() {
+        use osupvm_core::db::MapImportItem;
+        use osupvm_core::glicko2::SkillVector;
+
+        let make_item = |id: i64, rate: f64, rating: f64, is_loved: bool| MapImportItem {
+            beatmap_id: id,
+            beatmapset_id: id,
+            rate,
+            keys: 4,
+            artist: "Artist".into(),
+            title: format!("PP Test {id}"),
+            version: "4K".into(),
+            creator: "Mapper".into(),
+            od: 8.0,
+            bpm: 180.0 * rate,
+            length_sec: 120.0 / rate,
+            ln_ratio: 0.1,
+            stars: 4.5,
+            initial_rating: rating,
+            initial_rd: Some(120.0),
+            seed_rating: Some(rating),
+            dominant_skill: "Stream".into(),
+            skills: SkillVector::default(),
+            seed_source: "test".into(),
+            is_loved,
+        };
+
+        let mut db = Db::open_in_memory().unwrap();
+        // Close Loved 1.0x map and Ranked 1.2x map right at player's rating (1600),
+        // plus one Ranked 1.0x map further away (1900) requiring window expansion.
+        db.upsert_maps(&[
+            make_item(4_000_001, 1.0, 1600.0, true),
+            make_item(4_000_002, 1.2, 1600.0, false),
+            make_item(4_000_003, 1.0, 1900.0, false),
+        ])
+        .unwrap();
+        db.upsert_user(40, "PPTester", "", "RO", 1600.0, 1600.0)
+            .unwrap();
+
+        let config = AppConfig {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            public_url: "http://localhost:8080".into(),
+            db_path: ":memory:".into(),
+            persist_local_db: false,
+            osu_client_id: String::new(),
+            osu_client_secret: String::new(),
+            osu_callback_url: "http://localhost:8080/api/auth/callback".into(),
+            session_secret: "test".into(),
+            admin_token: String::new(),
+            glicko_tau: 0.5,
+            dev_mode: true,
+        };
+        let state = Arc::new(AppState {
+            config,
+            db: RwLock::new(db),
+            cache: RwLock::new(LeaderboardCache::default()),
+            osu: OsuApiClient::new(String::new(), String::new(), String::new()),
+            firestore: None,
+        });
+
+        let (_m, map) = matchmake(
+            &state,
+            40,
+            QueueParams {
+                keys: 4,
+                mode: "PRACTICE".into(),
+                skill_focus: None,
+                target_acc: 95.0,
+                rating_offset: 0.0,
+                pp_mode: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(map.beatmap_id, 4_000_003);
+        assert!((map.rate - 1.0).abs() < 1e-6);
+        assert!(!map.is_loved);
     }
 }

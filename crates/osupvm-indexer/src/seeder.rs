@@ -61,6 +61,7 @@ impl SeededRate {
             dominant_skill: self.dominant_skill,
             skills: self.skills,
             seed_source: self.seed_source,
+            is_loved: false,
         }
     }
 }
