@@ -499,10 +499,8 @@ async fn post_queue(
         QueueParams {
             keys: body.keys,
             mode: "RANKED".into(),
-            skill_focus: None,
             target_acc: 95.0,
             rating_offset: 0.0,
-            pp_mode: false,
         },
     )
     .await
@@ -525,10 +523,7 @@ async fn post_queue(
 #[derive(Deserialize)]
 struct PracticeReq {
     keys: u8,
-    skill: Option<String>,
     target_acc: Option<f64>,
-    #[serde(default)]
-    pp_mode: bool,
 }
 
 async fn post_practice(
@@ -560,10 +555,8 @@ async fn post_practice(
         QueueParams {
             keys: body.keys,
             mode: "PRACTICE".into(),
-            skill_focus: body.skill,
             target_acc,
             rating_offset,
-            pp_mode: body.pp_mode,
         },
     )
     .await
@@ -709,10 +702,8 @@ async fn get_map_leaderboard(
     } else {
         4
     };
-    let skill = q.get("skill").map(String::as_str);
     let search = q.get("q").map(String::as_str);
-    let no_filter = skill.unwrap_or("All").eq_ignore_ascii_case("All")
-        && search.unwrap_or("").trim().is_empty();
+    let no_filter = search.unwrap_or("").trim().is_empty();
     if no_filter {
         if let Ok(cache) = state.cache.read() {
             let payload = if keys == 7 {
@@ -724,7 +715,7 @@ async fn get_map_leaderboard(
         }
     }
     let db = state.db.read().unwrap();
-    let maps = db.get_map_leaderboard(keys, skill, search, 150).unwrap_or_default();
+    let maps = db.get_map_leaderboard(keys, search, 150).unwrap_or_default();
     json_ok(&maps)
 }
 

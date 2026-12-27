@@ -1,5 +1,5 @@
 import * as api from './api.js';
-import { SKILL_DEFS, renderRatingHistoryChart } from './charts.js';
+import { renderRatingHistoryChart } from './charts.js';
 
 // ============================================================================
 // Global Application State
@@ -29,9 +29,7 @@ const state = {
 
   // Practice controls (offset is inferred server-side from target_acc)
   practice: {
-    skill: 'All',
     target_acc: 95.0,
-    pp_mode: false,
   },
 
   // Leaderboards view
@@ -42,7 +40,6 @@ const state = {
   lbSort: { key: 'rating', dir: 'desc' },
 
   // Maps view
-  mapsSkill: 'All',
   mapsQuery: '',
   mapsList: [],
   mapsSort: { key: 'rating', dir: 'desc' },
@@ -415,9 +412,7 @@ async function handleQueuePractice(customParams = null) {
     state.resignArmed = false;
     const params = customParams || {
       keys: state.keys,
-      skill: state.practice.skill,
       target_acc: state.practice.target_acc,
-      pp_mode: Boolean(state.practice.pp_mode),
     };
     const res = await api.queuePractice(params);
     state.ongoing = {
@@ -426,7 +421,7 @@ async function handleQueuePractice(customParams = null) {
       remaining_sec: Number(res.remaining_sec ?? 600),
       expected_win_prob: res.expected_win_prob ?? null,
     };
-    showToast(`Practice ${params.keys}K match started (${params.skill}${params.pp_mode ? ' · PP Mode' : ''}).`, 'success');
+    showToast(`Practice ${params.keys}K match started (target ${Number(params.target_acc).toFixed(1)}%).`, 'success');
     renderPlayView();
   } catch (err) {
     showToast(err.message, 'error');
@@ -627,7 +622,7 @@ function renderPlayLoggedOut(main) {
       </div>
       <div class="home-feature">
         <h3>Practice Mode</h3>
-        <p>Train unranked without affecting your rating. Pick a specific skillset (Stream, Chordstream, Jack, Tech, LN, or Stamina) and set your desired target accuracy.</p>
+        <p>Train unranked without affecting your rating. Set your desired target accuracy and the matchmaker scales chart difficulty automatically.</p>
         <p>No desktop client, overlay, or Classic (osu!stable) scores — verified directly via osu! API v2.</p>
       </div>
     </section>
@@ -668,8 +663,6 @@ function renderPlayLobby(main) {
   const played = lad ? lad.matches_played : 0;
   const losses = Math.max(0, played - wins);
   const rank = lad ? lad.letter_rank : 'Z';
-
-  const skillOptions = ['All', ...SKILL_DEFS.map((d) => d.label)];
 
   main.innerHTML = `
     <section class="lobby-status">
@@ -732,26 +725,8 @@ function renderPlayLobby(main) {
           <span class="tag">Unranked</span>
         </h2>
         <p class="queue-desc">
-          Pick a skillset and target accuracy without affecting your ranked rating.
+          Pick a target accuracy without affecting your ranked rating.
         </p>
-
-        <div class="field-group">
-          <label>
-            <span>Skillset</span>
-            <span class="mono c-accent">${esc(state.practice.skill)}</span>
-          </label>
-          <div class="skill-chips" id="practice-skill-chips">
-            ${skillOptions
-              .map(
-                (label) => `
-              <button type="button" class="chip${state.practice.skill === label ? ' is-active' : ''}" data-practice-skill="${esc(label)}">
-                ${esc(label)}
-              </button>
-            `
-              )
-              .join('')}
-          </div>
-        </div>
 
         <div class="field-group">
           <label for="practice-acc-slider">
@@ -760,13 +735,6 @@ function renderPlayLobby(main) {
           </label>
           <input type="range" id="practice-acc-slider" class="range-input" min="92" max="99" step="0.5" value="${state.practice.target_acc}" />
           <div class="range-scale"><span>92%</span><span>95.5%</span><span>99%</span></div>
-        </div>
-
-        <div>
-          <label class="toggle-label" title="Only queue osu! Ranked maps at 1.0x rate so scores award osu! pp in osu!lazer (excludes custom rates and Loved maps)">
-            <input type="checkbox" id="practice-pp-mode" ${state.practice.pp_mode ? 'checked' : ''} />
-            <span>PP Mode (1.0x Ranked only)</span>
-          </label>
         </div>
 
         <div>
@@ -781,23 +749,11 @@ function renderPlayLobby(main) {
   document.getElementById('btn-queue-ranked').addEventListener('click', handleQueueRanked);
   document.getElementById('btn-queue-practice').addEventListener('click', () => handleQueuePractice());
 
-  document.querySelectorAll('[data-practice-skill]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.practice.skill = btn.dataset.practiceSkill;
-      renderPlayLobby(main);
-    });
-  });
-
   const accSlider = document.getElementById('practice-acc-slider');
   const accVal = document.getElementById('practice-acc-val');
   accSlider.addEventListener('input', () => {
     state.practice.target_acc = Number(accSlider.value);
     accVal.textContent = `${state.practice.target_acc.toFixed(1)}%`;
-  });
-
-  const ppToggle = document.getElementById('practice-pp-mode');
-  ppToggle.addEventListener('change', () => {
-    state.practice.pp_mode = ppToggle.checked;
   });
 }
 
@@ -811,9 +767,7 @@ function renderActiveMatch(main) {
   const beatmapsetId = map ? map.beatmapset_id : 0;
 
   const isRanked = match.mode === 'RANKED';
-  const modeLabel = isRanked
-    ? 'RANKED'
-    : `PRACTICE${match.skill_focus ? ` · ${match.skill_focus}` : ''}`;
+  const modeLabel = isRanked ? 'RANKED' : 'PRACTICE';
 
   const timerCls =
     remaining_sec <= 60 ? ' is-danger' : remaining_sec <= 120 ? ' is-warn' : '';
@@ -852,7 +806,6 @@ function renderActiveMatch(main) {
               <span class="tag tag-neutral">${esc(modeLabel)}</span>
               ${keyTag(match.keys)}
               <span class="tag">${fmtRate(match.rate)}</span>
-              ${map && map.dominant_skill ? `<span class="tag">${esc(map.dominant_skill)}</span>` : ''}
               ${map ? renderRankBadge(map.letter_rank) : ''}
               ${map ? `<span class="mono text-xs muted">${Math.round(map.rating)} ± ${Math.round(map.rd)}</span>` : ''}
             </div>
@@ -1084,7 +1037,7 @@ async function loadLeaderboardsView() {
     if (state.lbTab === 'players') {
       state.lbPlayers = await api.getUserLeaderboard(state.keys, state.lbPlayersAll);
     } else {
-      state.lbMaps = await api.getMapLeaderboard(state.keys, 'All', '');
+      state.lbMaps = await api.getMapLeaderboard(state.keys, '');
     }
     renderLeaderboardsView();
   } catch (err) {
@@ -1176,7 +1129,7 @@ function renderLeaderboardsView() {
                       <a href="osu://b/${m.beatmap_id}" title="Open in osu!lazer">${renderMapThumb(m)}</a>
                       <div class="entity-text">
                         <a href="https://osu.ppy.sh/b/${m.beatmap_id}" target="_blank" rel="noopener noreferrer" class="entity-title is-link">${esc(m.artist)} - ${esc(m.title)}</a>
-                        <span class="entity-sub">${esc(m.version)} · ${fmtRate(m.rate)} · ${esc(m.dominant_skill)} · ${Number(m.stars).toFixed(2)}★</span>
+                        <span class="entity-sub">${esc(m.version)} · ${fmtRate(m.rate)} · ${Number(m.stars).toFixed(2)}★</span>
                       </div>
                     </div>
                     <div class="entity-right">
@@ -1224,7 +1177,7 @@ function renderLeaderboardsView() {
               <span>Ranked only (10+ matches)</span>
             </label>
           `
-          : `<a href="#maps" class="link-underline light-font">Filter &amp; search all maps →</a>`
+          : `<a href="#maps" class="link-underline light-font">Search all maps →</a>`
       }
     </div>
 
@@ -1272,8 +1225,6 @@ async function loadMapsView() {
 }
 
 function renderMapsShell(main) {
-  const skills = ['All', ...SKILL_DEFS.map((d) => d.label)];
-
   main.innerHTML = `
     <div class="page-title-row">
       <div>
@@ -1284,16 +1235,6 @@ function renderMapsShell(main) {
     </div>
 
     <div class="toolbar">
-      <div class="skill-chips" id="maps-skill-chips">
-        ${skills
-          .map(
-            (sk) => `
-          <button type="button" class="chip${state.mapsSkill === sk ? ' is-active' : ''}" data-map-skill="${sk}">${sk}</button>
-        `
-          )
-          .join('')}
-      </div>
-
       <input type="search" id="maps-search-input" class="input search-input" placeholder="Search title, artist, diff…" value="${esc(state.mapsQuery)}" />
     </div>
 
@@ -1305,7 +1246,6 @@ function renderMapsShell(main) {
             <th class="is-sortable" style="width:94px;" data-maps-sort="rating">Rating</th>
             <th>Beatmap</th>
             <th class="text-right" style="width:54px;">Rate</th>
-            <th style="width:92px;">Skill</th>
             <th class="text-right is-sortable" style="width:58px;" data-maps-sort="stars">Stars</th>
             <th class="text-right is-sortable" style="width:48px;" data-maps-sort="bpm">BPM</th>
             <th class="text-right" style="width:40px;">OD</th>
@@ -1314,21 +1254,11 @@ function renderMapsShell(main) {
           </tr>
         </thead>
         <tbody id="maps-table-body" data-keys="${state.keys}">
-          <tr><td colspan="10" class="text-center muted" style="padding:28px;">Loading charts…</td></tr>
+          <tr><td colspan="9" class="text-center muted" style="padding:28px;">Loading charts…</td></tr>
         </tbody>
       </table>
     </div>
   `;
-
-  document.querySelectorAll('[data-map-skill]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.mapsSkill = btn.dataset.mapSkill;
-      document.querySelectorAll('[data-map-skill]').forEach((b) =>
-        b.classList.toggle('is-active', b.dataset.mapSkill === state.mapsSkill)
-      );
-      fetchAndRenderMapsRows();
-    });
-  });
 
   const searchInput = document.getElementById('maps-search-input');
   searchInput.addEventListener('input', () => {
@@ -1354,10 +1284,10 @@ async function fetchAndRenderMapsRows() {
   const tbody = document.getElementById('maps-table-body');
   if (!tbody) return;
   try {
-    state.mapsList = await api.getMapLeaderboard(state.keys, state.mapsSkill, state.mapsQuery.trim());
+    state.mapsList = await api.getMapLeaderboard(state.keys, state.mapsQuery.trim());
     renderMapsRowsOnly();
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="10" class="text-center c-loss" style="padding:24px;">${esc(err.message)}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="9" class="text-center c-loss" style="padding:24px;">${esc(err.message)}</td></tr>`;
   }
 }
 
@@ -1371,7 +1301,7 @@ function renderMapsRowsOnly() {
 
   const sorted = sortArray(state.mapsList || [], state.mapsSort, (m, k) => m[k]);
   if (sorted.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="10" class="text-center muted" style="padding:28px;">No ${state.keys}K beatmaps match your filter.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="9" class="text-center muted" style="padding:28px;">No ${state.keys}K beatmaps match your search.</td></tr>`;
     return;
   }
 
@@ -1389,7 +1319,6 @@ function renderMapsRowsOnly() {
           <span class="map-cell-sub">${esc(m.artist)} · [${esc(m.version)}]</span>
         </td>
         <td class="mono text-right nowrap">${fmtRate(m.rate)}</td>
-        <td class="nowrap"><span class="tag">${esc(m.dominant_skill)}</span></td>
         <td class="mono text-right nowrap">${Number(m.stars).toFixed(2)}★</td>
         <td class="mono text-right nowrap">${Math.round(m.bpm)}</td>
         <td class="mono text-right nowrap">${Number(m.od).toFixed(1)}</td>
@@ -1625,7 +1554,7 @@ function renderGuideView() {
     <article class="faq-entry">
       <h2>3. Ranked vs. Practice</h2>
       <p>In <strong>Ranked</strong>, both player and map ratings update using continuous Glicko-2+ centered at <strong>95.0%</strong> accuracy: higher accuracy earns a stronger win, while a passing near-miss below 95.0% softens the rating loss compared to failing or resigning.</p>
-      <p>In <strong>Practice</strong>, ratings never change. Pick any skillset (or <code>All</code>) and a target accuracy slider between <code>92%</code> and <code>99%</code>; the matchmaker automatically scales chart difficulty to match the chosen accuracy goal. Toggle <strong>PP Mode</strong> to restrict Practice to <code>1.0x</code> osu! Ranked maps only.</p>
+      <p>In <strong>Practice</strong>, ratings never change. Pick a target accuracy slider between <code>92%</code> and <code>99%</code>; the matchmaker automatically scales chart difficulty to match the chosen accuracy goal.</p>
     </article>
 
     <hr class="section-hr-subtle" />

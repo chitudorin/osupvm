@@ -6,10 +6,10 @@ use flate2::read::{DeflateDecoder, GzDecoder};
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use osupvm_core::db::{
-    id_to_mode, id_to_result, id_to_skill, mode_to_id, result_to_id, skill_to_id, Db, HistoryPoint,
-    MapRow, MatchRow, UserLadderRow, UserRow, RANKED_MAP_THRESHOLD, RANKED_USER_THRESHOLD,
+    id_to_mode, id_to_result, mode_to_id, result_to_id, Db, HistoryPoint, MapRow, MatchRow,
+    UserLadderRow, UserRow, RANKED_MAP_THRESHOLD, RANKED_USER_THRESHOLD,
 };
-use osupvm_core::glicko2::{letter_rank, SkillVector, DEFAULT_SIGMA};
+use osupvm_core::glicko2::{letter_rank, DEFAULT_SIGMA};
 use osupvm_core::time::{format_rfc3339, parse_rfc3339_secs, unix_now_secs};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -18,7 +18,7 @@ use std::io::{Read, Write};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
-/// 64 deterministic shards (`beatmap_id % 64`) pack beatmaps in compact binary `B2` format
+/// 64 deterministic shards (`beatmap_id % 64`) pack beatmaps in compact binary `B3` format
 /// inside Firestore `bytesValue` field `"p"` (<= 64 reads per cold start, zero base64 storage penalty).
 pub const NUM_MAP_SHARDS: usize = 64;
 /// 16 deterministic shards (`user_id % 16`) pack match history into <= 16 Firestore reads.
@@ -26,6 +26,7 @@ pub const NUM_MATCH_SHARDS: usize = 16;
 
 const GZIP_SHARD_PREFIX: &str = "gz:";
 const B2_MAGIC: &[u8; 2] = b"B2";
+const B3_MAGIC: &[u8; 2] = b"B3";
 const U2_MAGIC: &[u8; 2] = b"U2";
 const MS2_MAGIC: &[u8; 3] = b"MS2";
 
@@ -145,10 +146,11 @@ fn is_near_int(v: f64) -> bool {
 }
 
 // ============================================================================
-// Binary Format B2: Map Shards (stored in Firestore bytesValue "p")
+// Binary Format B3: Map Shards (stored in Firestore bytesValue "p")
+// (B2 legacy reader retained for seamless cold-start migration)
 // ============================================================================
 
-pub fn encode_shard_b2(rows: &[MapRow]) -> Result<Vec<u8>> {
+pub fn encode_shard_b3(rows: &[MapRow]) -> Result<Vec<u8>> {
     let mut by_bid: BTreeMap<i64, Vec<&MapRow>> = BTreeMap::new();
     let mut src_table: Vec<String> = Vec::new();
     let mut src_map: BTreeMap<&str, u8> = BTreeMap::new();
@@ -162,7 +164,7 @@ pub fn encode_shard_b2(rows: &[MapRow]) -> Result<Vec<u8>> {
         }
     }
 
-    let mut raw = Vec::with_capacity(rows.len() * 24 + 64);
+    let mut raw = Vec::with_capacity(rows.len() * 23 + 64);
     put_uvarint(&mut raw, src_table.len() as u64);
     for s in &src_table {
         put_str(&mut raw, s);
@@ -234,9 +236,6 @@ pub fn encode_shard_b2(rows: &[MapRow]) -> Result<Vec<u8>> {
             if int_seed {
                 flags |= 1 << 5;
             }
-            if rm.is_loved {
-                flags |= 1 << 6;
-            }
             raw.push(flags);
 
             let rate_bp = (rm.rate * 100.0).round().clamp(1.0, 255.0) as u8;
@@ -244,9 +243,7 @@ pub fn encode_shard_b2(rows: &[MapRow]) -> Result<Vec<u8>> {
             let stars_bp = (rm.stars * 100.0).round().clamp(0.0, 65535.0) as u64;
             put_uvarint(&mut raw, stars_bp);
 
-            let dom = skill_to_id(&rm.dominant_skill);
             let src_id = src_map.get(rm.seed_source.as_str()).copied().unwrap_or(0);
-            raw.push(dom);
             raw.push(src_id);
 
             if int_rating {
@@ -282,16 +279,13 @@ pub fn encode_shard_b2(rows: &[MapRow]) -> Result<Vec<u8>> {
 
     let compressed = deflate_best(&raw)?;
     let mut out = Vec::with_capacity(2 + compressed.len());
-    out.extend_from_slice(B2_MAGIC);
+    out.extend_from_slice(B3_MAGIC);
     out.extend_from_slice(&compressed);
     Ok(out)
 }
 
-pub fn decode_shard_b2(data: &[u8]) -> Result<Vec<MapRow>> {
-    if data.len() < 2 || &data[..2] != B2_MAGIC {
-        bail!("invalid B2 shard header");
-    }
-    let raw = inflate_bytes(&data[2..])?;
+fn decode_shard_binary(body: &[u8], has_legacy_dom: bool) -> Result<Vec<MapRow>> {
+    let raw = inflate_bytes(body)?;
     let mut r = BinReader::new(&raw);
 
     let src_count = r.uvarint()? as usize;
@@ -334,12 +328,13 @@ pub fn decode_shard_b2(data: &[u8]) -> Result<Vec<MapRow>> {
             let int_rating = (flags & (1 << 3)) != 0;
             let int_rd = (flags & (1 << 4)) != 0;
             let int_seed = (flags & (1 << 5)) != 0;
-            let is_loved = (flags & (1 << 6)) != 0;
 
             let rate_bp = r.u8()?;
             let rate = (rate_bp as f64) / 100.0;
             let stars = (r.uvarint()? as f64) / 100.0;
-            let dom = r.u8()?;
+            if has_legacy_dom {
+                let _legacy_dom = r.u8()?;
+            }
             let src_id = r.u8()? as usize;
 
             let rating = if int_rating {
@@ -401,8 +396,6 @@ pub fn decode_shard_b2(data: &[u8]) -> Result<Vec<MapRow>> {
                 length_sec,
                 ln_ratio,
                 stars,
-                dominant_skill: id_to_skill(dom).to_string(),
-                skills: SkillVector::default(),
                 seed_source,
                 rating,
                 seed_rating,
@@ -411,11 +404,24 @@ pub fn decode_shard_b2(data: &[u8]) -> Result<Vec<MapRow>> {
                 wins,
                 matches_played: mp,
                 letter_rank: letter_rank(rating, mp, RANKED_MAP_THRESHOLD).to_string(),
-                is_loved,
             });
         }
     }
     Ok(out)
+}
+
+pub fn decode_shard_b3(data: &[u8]) -> Result<Vec<MapRow>> {
+    if data.len() < 2 || &data[..2] != B3_MAGIC {
+        bail!("invalid B3 shard header");
+    }
+    decode_shard_binary(&data[2..], false)
+}
+
+pub fn decode_shard_b2(data: &[u8]) -> Result<Vec<MapRow>> {
+    if data.len() < 2 || &data[..2] != B2_MAGIC {
+        bail!("invalid B2 shard header");
+    }
+    decode_shard_binary(&data[2..], true)
 }
 
 pub fn decode_shard_payload(raw: &str) -> Result<Vec<MapRow>> {
@@ -433,7 +439,9 @@ pub fn decode_shard_payload(raw: &str) -> Result<Vec<MapRow>> {
 pub fn decode_shard_field(field: &FsFieldData) -> Result<Vec<MapRow>> {
     match field {
         FsFieldData::Bytes(b) => {
-            if b.starts_with(B2_MAGIC) {
+            if b.starts_with(B3_MAGIC) {
+                decode_shard_b3(b)
+            } else if b.starts_with(B2_MAGIC) {
                 decode_shard_b2(b)
             } else {
                 let s = String::from_utf8_lossy(b);
@@ -638,9 +646,6 @@ pub fn encode_match_shard_ms2(rows: &[MatchRow]) -> Result<Vec<u8>> {
         if mode_to_id(&m.mode) == 1 {
             flags |= 1 << 1;
         }
-        if m.skill_focus.as_deref().is_some_and(|s| !s.is_empty()) {
-            flags |= 1 << 2;
-        }
         if m.score_id.is_some() {
             flags |= 1 << 3;
         }
@@ -662,11 +667,6 @@ pub fn encode_match_shard_ms2(rows: &[MatchRow]) -> Result<Vec<u8>> {
         put_uvarint(&mut raw, (m.target_acc * 100.0).round().clamp(0.0, 10_000.0) as u64);
         raw.extend_from_slice(&(m.rating_before as f32).to_le_bytes());
 
-        if let Some(ref sk) = m.skill_focus {
-            if !sk.is_empty() {
-                raw.push(skill_to_id(sk));
-            }
-        }
         if let Some(sid) = m.score_id {
             put_svarint(&mut raw, sid);
         }
@@ -724,11 +724,9 @@ pub fn decode_match_shard_ms2(data: &[u8]) -> Result<Vec<MatchRow>> {
         let target_acc = (r.uvarint()? as f64) / 100.0;
         let rating_before = r.f32()? as f64;
 
-        let skill_focus = if (flags & (1 << 2)) != 0 {
-            Some(id_to_skill(r.u8()?).to_string())
-        } else {
-            None
-        };
+        if (flags & (1 << 2)) != 0 {
+            let _legacy_skill_focus = r.u8()?;
+        }
         let score_id = if (flags & (1 << 3)) != 0 {
             Some(r.svarint()?)
         } else {
@@ -762,7 +760,6 @@ pub fn decode_match_shard_ms2(data: &[u8]) -> Result<Vec<MatchRow>> {
             rate,
             keys,
             mode,
-            skill_focus,
             target_acc,
             result,
             score_id,
@@ -977,8 +974,13 @@ impl FirestoreStore {
 
     /// Hydrate local arena Db from Cloud Firestore on startup.
     /// Streams `map_shards` (pageSize=8), `users` (pageSize=64), and `match_shards` (pageSize=8)
-    /// directly into the compact arena, and auto-migrates legacy `maps/*` and `matches/*` docs.
-    pub async fn hydrate_db(&self, db: &mut Db, dev_mode: bool) -> Result<(usize, usize, usize)> {
+    /// directly into the compact arena, auto-migrates legacy `maps/*` and `matches/*` docs,
+    /// and returns any map shard indices still stored in pre-B3 format for one-time rewrite.
+    pub async fn hydrate_db(
+        &self,
+        db: &mut Db,
+        dev_mode: bool,
+    ) -> Result<(usize, usize, usize, Vec<usize>)> {
         db.set_defer_save(true);
         let result = self.hydrate_db_inner(db, dev_mode).await;
         db.set_defer_save(false);
@@ -988,13 +990,32 @@ impl FirestoreStore {
         result
     }
 
-    async fn hydrate_db_inner(&self, db: &mut Db, dev_mode: bool) -> Result<(usize, usize, usize)> {
+    async fn hydrate_db_inner(
+        &self,
+        db: &mut Db,
+        dev_mode: bool,
+    ) -> Result<(usize, usize, usize, Vec<usize>)> {
         // 1. Stream sharded maps (at most 64 Firestore reads)
         let mut maps_restored = 0usize;
-        self.for_each_collection_doc("map_shards", 8, |_, field| {
+        let mut legacy_map_shards = BTreeSet::new();
+        self.for_each_collection_doc("map_shards", 8, |doc_id, field| {
+            let is_b3 = matches!(&field, FsFieldData::Bytes(b) if b.starts_with(B3_MAGIC));
             if let Ok(mut rows) = decode_shard_field(&field) {
                 if !dev_mode {
                     rows.retain(|r| r.seed_source != "demo-seed");
+                }
+                if !is_b3 {
+                    if let Some(s) = doc_id
+                        .strip_prefix("shard_")
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .filter(|&n| n < NUM_MAP_SHARDS)
+                    {
+                        legacy_map_shards.insert(s);
+                    } else {
+                        for r in &rows {
+                            legacy_map_shards.insert(map_shard_of(r.beatmap_id));
+                        }
+                    }
                 }
                 if !rows.is_empty() {
                     maps_restored += db.restore_map_rows(&rows)?;
@@ -1032,12 +1053,14 @@ impl FirestoreStore {
                 let rows = db.get_maps_in_shard(shard, NUM_MAP_SHARDS)?;
                 if let Err(e) = self.save_map_shard(shard, &rows).await {
                     tracing::warn!("Legacy migration shard_{shard:02} write failed: {e}");
+                } else {
+                    legacy_map_shards.remove(&shard);
                 }
             }
             for doc_id in legacy_map_ids {
                 let _ = self.delete_document("maps", &doc_id).await;
             }
-            tracing::info!("Migrated legacy maps/* into B2 binary map_shards");
+            tracing::info!("Migrated legacy maps/* into B3 binary map_shards");
         }
 
         // 3. Stream users
@@ -1106,7 +1129,12 @@ impl FirestoreStore {
             tracing::info!("Migrated legacy matches/* into MS2 binary match_shards");
         }
 
-        Ok((users_restored, maps_restored, matches_restored))
+        Ok((
+            users_restored,
+            maps_restored,
+            matches_restored,
+            legacy_map_shards.into_iter().collect(),
+        ))
     }
 
     pub async fn save_map_shard(&self, shard: usize, rows: &[MapRow]) -> Result<()> {
@@ -1115,7 +1143,7 @@ impl FirestoreStore {
             let _ = self.delete_document("map_shards", &doc_id).await;
             return Ok(());
         }
-        let encoded = encode_shard_b2(rows)?;
+        let encoded = encode_shard_b3(rows)?;
         self.patch_bytes_doc("map_shards", &doc_id, &encoded).await
     }
 
@@ -1159,8 +1187,46 @@ mod tests {
         format!("{GZIP_SHARD_PREFIX}{}", BASE64.encode(gz))
     }
 
+    fn legacy_encode_b2(rows: &[MapRow]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        put_uvarint(&mut raw, 1);
+        put_str(&mut raw, &rows[0].seed_source);
+        put_uvarint(&mut raw, rows.len() as u64);
+        let mut prev_bid = 0i64;
+        let mut prev_bsid = 0i64;
+        for rm in rows {
+            put_svarint(&mut raw, rm.beatmap_id - prev_bid);
+            prev_bid = rm.beatmap_id;
+            put_svarint(&mut raw, rm.beatmapset_id - prev_bsid);
+            prev_bsid = rm.beatmapset_id;
+            let od_x10 = (rm.od * 10.0).round().clamp(0.0, 127.0) as u8;
+            raw.push((if rm.keys == 7 { 0x80 } else { 0 }) | od_x10);
+            put_uvarint(&mut raw, ((rm.bpm / rm.rate) * 10.0).round() as u64);
+            put_uvarint(&mut raw, ((rm.length_sec * rm.rate) * 10.0).round() as u64);
+            put_uvarint(&mut raw, (rm.ln_ratio * 1000.0).round() as u64);
+            put_str(&mut raw, &rm.artist);
+            put_str(&mut raw, &rm.title);
+            put_str(&mut raw, &rm.version);
+            put_str(&mut raw, &rm.creator);
+            put_uvarint(&mut raw, 1);
+            // Set int_rating (bit 3), int_rd (bit 4), and legacy is_loved (bit 6)
+            raw.push((1 << 3) | (1 << 4) | (1 << 6));
+            raw.push((rm.rate * 100.0).round() as u8);
+            put_uvarint(&mut raw, (rm.stars * 100.0).round() as u64);
+            raw.push(2); // legacy dominant_skill ("Jack")
+            raw.push(0); // src_id
+            put_svarint(&mut raw, rm.rating.round() as i64);
+            put_uvarint(&mut raw, rm.rd.round() as u64);
+        }
+        let compressed = deflate_best(&raw).unwrap();
+        let mut out = Vec::with_capacity(2 + compressed.len());
+        out.extend_from_slice(B2_MAGIC);
+        out.extend_from_slice(&compressed);
+        out
+    }
+
     #[test]
-    fn b2_shard_roundtrip_legacy_fallback_and_beats_legacy_by_50pct() {
+    fn b3_shard_roundtrip_legacy_b2_and_gz_fallback() {
         let mut db = Db::open_in_memory().unwrap();
         db.seed_demo_catalog().unwrap();
         let base_rows = db.export_all_maps().unwrap();
@@ -1176,7 +1242,6 @@ mod tests {
                 cloned.version = format!("{}K Diff {}", r.keys, seq % 40);
                 cloned.rating = 1100.0 + ((seq * 73) % 1100) as f64;
                 cloned.seed_rating = cloned.rating;
-                cloned.is_loved = (seq % 13) == 0;
                 rows.push(cloned);
                 seq += 1;
                 if rows.len() >= 600 {
@@ -1186,32 +1251,32 @@ mod tests {
         }
 
         let legacy_gz_b64 = legacy_encode_gz_b64(&rows);
-        let b2 = encode_shard_b2(&rows).unwrap();
-        assert!(b2.starts_with(B2_MAGIC));
+        let b3 = encode_shard_b3(&rows).unwrap();
+        assert!(b3.starts_with(B3_MAGIC));
 
-        // B2 raw bytes stored in Firestore bytesValue must be < 50% of legacy gz: base64 stringValue
+        // B3 raw bytes stored in Firestore bytesValue must be < 50% of legacy gz: base64 stringValue
         assert!(
-            b2.len() * 2 <= legacy_gz_b64.len(),
-            "expected B2 ({} B) <= 50% of legacy gz:b64 ({} B)",
-            b2.len(),
+            b3.len() * 2 <= legacy_gz_b64.len(),
+            "expected B3 ({} B) <= 50% of legacy gz:b64 ({} B)",
+            b3.len(),
             legacy_gz_b64.len()
         );
 
-        let decoded_b2 = decode_shard_b2(&b2).unwrap();
-        assert_eq!(decoded_b2.len(), rows.len());
-        assert_eq!(decoded_b2[0].beatmap_id, rows[0].beatmap_id);
-        assert_eq!(decoded_b2[0].title, rows[0].title);
-        assert!((decoded_b2[599].rating - rows[599].rating).abs() < 1e-4);
-        assert_eq!(
-            decoded_b2.iter().find(|r| r.beatmap_id == rows[0].beatmap_id).unwrap().is_loved,
-            true
-        );
-        assert_eq!(
-            decoded_b2.iter().find(|r| r.beatmap_id == rows[1].beatmap_id).unwrap().is_loved,
-            false
-        );
+        let decoded_b3 = decode_shard_field(&FsFieldData::Bytes(b3)).unwrap();
+        assert_eq!(decoded_b3.len(), rows.len());
+        assert_eq!(decoded_b3[0].beatmap_id, rows[0].beatmap_id);
+        assert_eq!(decoded_b3[0].title, rows[0].title);
+        assert!((decoded_b3[599].rating - rows[599].rating).abs() < 1e-4);
 
-        // Legacy fallbacks still work
+        // Legacy B2 blobs (with dominant_skill byte + is_loved flag bit) still decode cleanly
+        let legacy_b2 = legacy_encode_b2(&rows[..10]);
+        let decoded_b2 = decode_shard_field(&FsFieldData::Bytes(legacy_b2)).unwrap();
+        assert_eq!(decoded_b2.len(), 10);
+        assert_eq!(decoded_b2[0].beatmap_id, rows[0].beatmap_id);
+        assert_eq!(decoded_b2[9].title, rows[9].title);
+        assert!((decoded_b2[9].rating - rows[9].rating).abs() < 1e-4);
+
+        // Legacy gz: and raw JSON fallbacks still work
         let decoded_gz = decode_shard_payload(&legacy_gz_b64).unwrap();
         assert_eq!(decoded_gz.len(), rows.len());
         let raw_json = serde_json::to_string(&rows).unwrap();
@@ -1273,7 +1338,7 @@ mod tests {
     }
 
     #[test]
-    fn ms2_match_shard_roundtrip_and_size_reduction() {
+    fn ms2_match_shard_roundtrip_and_legacy_skill_focus_skip() {
         let mut rows = Vec::new();
         let mut legacy_total = 0usize;
         for i in 0..100i64 {
@@ -1284,7 +1349,6 @@ mod tests {
                 rate: 1.0,
                 keys: 4,
                 mode: "RANKED".into(),
-                skill_focus: None,
                 target_acc: 95.0,
                 result: if i % 2 == 0 { "WIN".into() } else { "LOSS".into() },
                 score_id: Some(900_000 + i),
@@ -1315,6 +1379,30 @@ mod tests {
         assert_eq!(decoded[0].match_id, 1);
         assert_eq!(decoded[99].match_id, 100);
         assert!((decoded[0].accuracy.unwrap() - 94.5).abs() < 1e-6);
+
+        // Legacy MS2 record with bit 2 (skill_focus) set still decodes cleanly
+        let mut raw = Vec::new();
+        put_uvarint(&mut raw, 1);
+        put_svarint(&mut raw, 77);
+        put_svarint(&mut raw, 1000);
+        put_svarint(&mut raw, 1_840_595);
+        put_svarint(&mut raw, 1_766_000_000);
+        raw.push((1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)); // PRACTICE + legacy skill_focus + score_id + accuracy
+        raw.push(1); // WIN
+        put_uvarint(&mut raw, 100); // 1.0x
+        put_uvarint(&mut raw, 9500); // 95.0%
+        raw.extend_from_slice(&1450.0f32.to_le_bytes());
+        raw.push(2); // legacy skill_focus byte ("Jack")
+        put_svarint(&mut raw, 555_123); // score_id
+        put_uvarint(&mut raw, 9642); // 96.42%
+        let mut legacy_ms2 = Vec::from(MS2_MAGIC.as_slice());
+        legacy_ms2.extend_from_slice(&deflate_best(&raw).unwrap());
+        let legacy_decoded = decode_match_shard_ms2(&legacy_ms2).unwrap();
+        assert_eq!(legacy_decoded.len(), 1);
+        assert_eq!(legacy_decoded[0].match_id, 77);
+        assert_eq!(legacy_decoded[0].mode, "PRACTICE");
+        assert_eq!(legacy_decoded[0].score_id, Some(555_123));
+        assert!((legacy_decoded[0].accuracy.unwrap() - 96.42).abs() < 1e-6);
     }
 
     #[test]
@@ -1327,7 +1415,7 @@ mod tests {
                 "rate": 1.0,
                 "keys": 4,
                 "mode": "RANKED",
-                "skill_focus": null,
+                "skill_focus": "Stream",
                 "target_acc": 95.0,
                 "result": "WIN",
                 "score_id": 999,

@@ -19,15 +19,6 @@ function fmtShortDate(iso) {
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
-export const SKILL_DEFS = [
-  { key: 'stream', label: 'Stream' },
-  { key: 'chordstream', label: 'Chordstream' },
-  { key: 'jack', label: 'Jack' },
-  { key: 'tech', label: 'Tech' },
-  { key: 'ln', label: 'LN' },
-  { key: 'stamina', label: 'Stamina' },
-];
-
 const RANK_COLOR_MAP = {
   X: '#f38bc6',
   U: '#ffa8a8',

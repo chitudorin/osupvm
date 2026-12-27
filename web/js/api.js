@@ -74,14 +74,12 @@ export function queueRanked(keys) {
   });
 }
 
-export function queuePractice({ keys, skill, target_acc, pp_mode = false }) {
+export function queuePractice({ keys, target_acc }) {
   return request('/api/match/practice', {
     method: 'POST',
     body: {
       keys: Number(keys),
-      skill,
       target_acc: Number(target_acc),
-      pp_mode: Boolean(pp_mode),
     },
   });
 }
@@ -112,10 +110,9 @@ export function getUserLeaderboard(keys = 4, all = true) {
   return request(`/api/leaderboard/users?${params.toString()}`);
 }
 
-export function getMapLeaderboard(keys = 4, skill = 'All', q = '') {
+export function getMapLeaderboard(keys = 4, q = '') {
   const params = new URLSearchParams({
     keys: String(keys),
-    skill: skill || 'All',
     q: q || '',
   });
   return request(`/api/leaderboard/maps?${params.toString()}`);

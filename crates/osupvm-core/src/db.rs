@@ -1,4 +1,4 @@
-use crate::glicko2::{letter_rank, GlickoRating, SkillVector, DEFAULT_RD, DEFAULT_SIGMA};
+use crate::glicko2::{letter_rank, GlickoRating, DEFAULT_RD, DEFAULT_SIGMA};
 use crate::time::{format_rfc3339, parse_rfc3339_secs, unix_now_secs};
 use anyhow::{bail, Result};
 use flate2::read::DeflateDecoder;
@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 pub const RANKED_USER_THRESHOLD: i64 = 10;
 pub const RANKED_MAP_THRESHOLD: i64 = 5;
 const NUM_SHARDS: usize = 64;
-const DB_MAGIC: &[u8; 8] = b"OPVMDB01";
+const DB_MAGIC_V1: &[u8; 8] = b"OPVMDB01";
+const DB_MAGIC: &[u8; 8] = b"OPVMDB02";
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const MAX_HISTORY_LEN: usize = 200;
 
@@ -56,9 +57,6 @@ pub struct MapRow {
     pub length_sec: f64,
     pub ln_ratio: f64,
     pub stars: f64,
-    pub dominant_skill: String,
-    #[serde(default, skip_serializing_if = "SkillVector::is_zero")]
-    pub skills: SkillVector,
     pub seed_source: String,
     pub rating: f64,
     #[serde(default)]
@@ -68,8 +66,6 @@ pub struct MapRow {
     pub wins: i64,
     pub matches_played: i64,
     pub letter_rank: String,
-    #[serde(default)]
-    pub is_loved: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,7 +76,6 @@ pub struct MatchRow {
     pub rate: f64,
     pub keys: u8,
     pub mode: String, // "RANKED" | "PRACTICE"
-    pub skill_focus: Option<String>,
     pub target_acc: f64,
     pub result: String, // "ONGOING" | "WIN" | "LOSS" | "RESIGN" | "TIMEOUT"
     pub score_id: Option<i64>,
@@ -130,61 +125,12 @@ pub struct MapImportItem {
     pub initial_rd: Option<f64>,
     #[serde(default)]
     pub seed_rating: Option<f64>,
-    pub dominant_skill: String,
-    #[serde(default)]
-    pub skills: SkillVector,
     pub seed_source: String,
-    #[serde(default)]
-    pub is_loved: bool,
 }
 
 // ============================================================================
 // Compact encoding helpers
 // ============================================================================
-
-#[inline]
-pub fn skill_to_id(s: &str) -> u8 {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "stream" => 0,
-        "chordstream" => 1,
-        "jack" => 2,
-        "tech" => 3,
-        "ln" => 4,
-        "stamina" => 5,
-        _ => 6,
-    }
-}
-
-#[inline]
-pub fn id_to_skill(id: u8) -> &'static str {
-    match id {
-        0 => "Stream",
-        1 => "Chordstream",
-        2 => "Jack",
-        3 => "Tech",
-        4 => "LN",
-        5 => "Stamina",
-        _ => "Hybrid",
-    }
-}
-
-#[inline]
-fn skill_filter_to_id(s: Option<&str>) -> Option<u8> {
-    let raw = s?.trim();
-    if raw.is_empty() || raw.eq_ignore_ascii_case("All") {
-        return None;
-    }
-    Some(match raw.to_ascii_lowercase().as_str() {
-        "stream" => 0,
-        "chordstream" => 1,
-        "jack" => 2,
-        "tech" => 3,
-        "ln" => 4,
-        "stamina" => 5,
-        "hybrid" => 6,
-        _ => 255, // unknown filter matches nothing
-    })
-}
 
 #[inline]
 pub fn mode_to_id(mode: &str) -> u8 {
@@ -301,7 +247,6 @@ struct BeatmapMeta {
     ln_ratio_x1000: u16,
     od_x10: u8,
     keys: u8,
-    is_loved: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -316,7 +261,6 @@ struct MapRateEntry {
     rate_bp: u16,
     stars_bp: u16,
     sigma_x10000: u16,
-    dominant_skill: u8,
     seed_source_id: u8,
 }
 
@@ -364,7 +308,6 @@ struct CompactMatch {
     keys: u8,
     mode: u8,
     result: u8,
-    skill_focus: u8, // 255 = None, else 0..=6
 }
 
 // ============================================================================
@@ -532,7 +475,9 @@ impl Db {
                 let mut bak = p.as_os_str().to_os_string();
                 bak.push(".sqlite.bak");
                 let _ = std::fs::rename(&p, &bak);
-            } else if bytes.len() >= 16 && &bytes[..8] == DB_MAGIC {
+            } else if bytes.len() >= 16
+                && (&bytes[..8] == DB_MAGIC || &bytes[..8] == DB_MAGIC_V1)
+            {
                 db.load_binary_bytes(&bytes)?;
             }
         }
@@ -596,7 +541,7 @@ impl Db {
             w_u16(&mut raw, bm.base_len_x10);
             w_u16(&mut raw, bm.ln_ratio_x1000);
             w_u8(&mut raw, bm.od_x10);
-            w_u8(&mut raw, (bm.keys & 0x7f) | if bm.is_loved { 0x80 } else { 0 });
+            w_u8(&mut raw, bm.keys);
             w_u32(&mut raw, bm.first_rate);
         }
         w_u32(&mut raw, self.rates.len() as u32);
@@ -611,7 +556,6 @@ impl Db {
             w_u16(&mut raw, r.rate_bp);
             w_u16(&mut raw, r.stars_bp);
             w_u16(&mut raw, r.sigma_x10000);
-            w_u8(&mut raw, r.dominant_skill);
             w_u8(&mut raw, r.seed_source_id);
         }
         deflate_fast(&raw)
@@ -668,15 +612,21 @@ impl Db {
             w_u8(&mut raw, m.keys);
             w_u8(&mut raw, m.mode);
             w_u8(&mut raw, m.result);
-            w_u8(&mut raw, m.skill_focus);
         }
         deflate_fast(&raw)
     }
 
     fn load_binary_bytes(&mut self, data: &[u8]) -> Result<()> {
-        if data.len() < 16 || &data[..8] != DB_MAGIC {
+        if data.len() < 16 {
             bail!("invalid DB magic");
         }
+        let is_v1 = if &data[..8] == DB_MAGIC {
+            false
+        } else if &data[..8] == DB_MAGIC_V1 {
+            true
+        } else {
+            bail!("invalid DB magic");
+        };
         let maps_len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
         let maps_end = 12 + maps_len;
         if maps_end + 4 > data.len() {
@@ -720,9 +670,7 @@ impl Db {
             let base_len_x10 = r.u16()?;
             let ln_ratio_x1000 = r.u16()?;
             let od_x10 = r.u8()?;
-            let keys_raw = r.u8()?;
-            let is_loved = (keys_raw & 0x80) != 0;
-            let keys = keys_raw & 0x7f;
+            let keys = r.u8()? & 0x7f;
             let first_rate = r.u32()?;
             let (artist_off, artist_len) = self.text.push(&artist);
             let (title_off, title_len) = self.text.push(&title);
@@ -746,7 +694,6 @@ impl Db {
                 ln_ratio_x1000,
                 od_x10,
                 keys,
-                is_loved,
             });
             self.beatmap_by_id.insert(beatmap_id, idx);
             let shard = (beatmap_id.unsigned_abs() % (NUM_SHARDS as u64)) as usize;
@@ -756,23 +703,36 @@ impl Db {
         self.rates.clear();
         self.rates.reserve(rate_count);
         for _ in 0..rate_count {
+            let beatmap_idx = r.u32()?;
+            let next_rate = r.u32()?;
+            let rating = r.f32()?;
+            let seed_rating = r.f32()?;
+            let rd = r.f32()?;
+            let wins = r.u32()?;
+            let matches_played = r.u32()?;
+            let rate_bp = r.u16()?;
+            let stars_bp = r.u16()?;
+            let sigma_x10000 = r.u16()?;
+            if is_v1 {
+                let _legacy_dominant_skill = r.u8()?;
+            }
+            let seed_source_id = r.u8()?;
             self.rates.push(MapRateEntry {
-                beatmap_idx: r.u32()?,
-                next_rate: r.u32()?,
-                rating: r.f32()?,
-                seed_rating: r.f32()?,
-                rd: r.f32()?,
-                wins: r.u32()?,
-                matches_played: r.u32()?,
-                rate_bp: r.u16()?,
-                stars_bp: r.u16()?,
-                sigma_x10000: r.u16()?,
-                dominant_skill: r.u8()?,
-                seed_source_id: r.u8()?,
+                beatmap_idx,
+                next_rate,
+                rating,
+                seed_rating,
+                rd,
+                wins,
+                matches_played,
+                rate_bp,
+                stars_bp,
+                sigma_x10000,
+                seed_source_id,
             });
         }
         self.rebuild_rating_indices();
-        self.cached_maps_blob = Some(maps_blob.to_vec());
+        self.cached_maps_blob = if is_v1 { None } else { Some(maps_blob.to_vec()) };
 
         // Decode state (users + matches)
         let state_raw = inflate_all(state_blob)?;
@@ -858,8 +818,10 @@ impl Db {
                 keys: r.u8()?,
                 mode: r.u8()?,
                 result: r.u8()?,
-                skill_focus: r.u8()?,
             };
+            if is_v1 {
+                let _legacy_skill_focus = r.u8()?;
+            }
             let idx = self.matches.len();
             self.match_by_id.insert(m.match_id, idx);
             self.user_matches.entry(m.user_id).or_default().push(idx);
@@ -953,8 +915,6 @@ impl Db {
             length_sec,
             ln_ratio: (bm.ln_ratio_x1000 as f64) / 1000.0,
             stars: (r.stars_bp as f64) / 100.0,
-            dominant_skill: id_to_skill(r.dominant_skill).to_string(),
-            skills: SkillVector::default(),
             seed_source,
             rating,
             seed_rating,
@@ -963,7 +923,6 @@ impl Db {
             wins: r.wins as i64,
             matches_played: mp,
             letter_rank: letter_rank(rating, mp, RANKED_MAP_THRESHOLD).to_string(),
-            is_loved: bm.is_loved,
         }
     }
 
@@ -975,11 +934,6 @@ impl Db {
             rate: bp_to_rate(m.rate_bp),
             keys: m.keys,
             mode: id_to_mode(m.mode).to_string(),
-            skill_focus: if m.skill_focus == 255 {
-                None
-            } else {
-                Some(id_to_skill(m.skill_focus).to_string())
-            },
             target_acc: (m.target_acc_bp as f64) / 100.0,
             result: id_to_result(m.result).to_string(),
             score_id: if m.score_id == 0 {
@@ -1233,7 +1187,6 @@ impl Db {
                 .clamp(0.0, u16::MAX as f64) as u16;
             let ln_ratio_x1000 = (m.ln_ratio * 1000.0).round().clamp(0.0, 1000.0) as u16;
             let stars_bp = (m.stars * 100.0).round().clamp(0.0, u16::MAX as f64) as u16;
-            let dom_id = skill_to_id(&m.dominant_skill);
             let src_id = self.intern_seed_source(&m.seed_source);
 
             let bi = if let Some(&existing_bi) = self.beatmap_by_id.get(&m.beatmap_id) {
@@ -1242,7 +1195,6 @@ impl Db {
                 bm.base_bpm_x10 = base_bpm_x10;
                 bm.base_len_x10 = base_len_x10;
                 bm.ln_ratio_x1000 = ln_ratio_x1000;
-                bm.is_loved = m.is_loved;
                 existing_bi
             } else {
                 let (artist_off, artist_len) = self.text.push(&m.artist);
@@ -1267,7 +1219,6 @@ impl Db {
                     ln_ratio_x1000,
                     od_x10,
                     keys: m.keys,
-                    is_loved: m.is_loved,
                 });
                 self.beatmap_by_id.insert(m.beatmap_id, idx);
                 let shard = (m.beatmap_id.unsigned_abs() % (NUM_SHARDS as u64)) as usize;
@@ -1288,7 +1239,6 @@ impl Db {
             if let Some(ri) = found {
                 let entry = &mut self.rates[ri];
                 entry.stars_bp = stars_bp;
-                entry.dominant_skill = dom_id;
                 entry.seed_source_id = src_id;
                 entry.seed_rating = seed_r;
                 if entry.matches_played == 0 {
@@ -1310,7 +1260,6 @@ impl Db {
                     rate_bp,
                     stars_bp,
                     sigma_x10000: (DEFAULT_SIGMA * 10_000.0).round() as u16,
-                    dominant_skill: dom_id,
                     seed_source_id: src_id,
                 });
             }
@@ -1348,7 +1297,6 @@ impl Db {
                 .clamp(0.0, u16::MAX as f64) as u16;
             let ln_ratio_x1000 = (m.ln_ratio * 1000.0).round().clamp(0.0, 1000.0) as u16;
             let stars_bp = (m.stars * 100.0).round().clamp(0.0, u16::MAX as f64) as u16;
-            let dom_id = skill_to_id(&m.dominant_skill);
             let src_id = self.intern_seed_source(&m.seed_source);
 
             let bi = if let Some(&existing_bi) = self.beatmap_by_id.get(&m.beatmap_id) {
@@ -1384,7 +1332,6 @@ impl Db {
                 bm.base_bpm_x10 = base_bpm_x10;
                 bm.base_len_x10 = base_len_x10;
                 bm.ln_ratio_x1000 = ln_ratio_x1000;
-                bm.is_loved = m.is_loved;
                 if let Some((o, l)) = artist_span {
                     bm.artist_off = o;
                     bm.artist_len = l;
@@ -1425,7 +1372,6 @@ impl Db {
                     ln_ratio_x1000,
                     od_x10,
                     keys: m.keys,
-                    is_loved: m.is_loved,
                 });
                 self.beatmap_by_id.insert(m.beatmap_id, idx);
                 let shard = (m.beatmap_id.unsigned_abs() % (NUM_SHARDS as u64)) as usize;
@@ -1451,7 +1397,6 @@ impl Db {
                 entry.wins = m.wins.max(0) as u32;
                 entry.matches_played = m.matches_played.max(0) as u32;
                 entry.stars_bp = stars_bp;
-                entry.dominant_skill = dom_id;
                 entry.seed_source_id = src_id;
             } else {
                 let ri = self.rates.len() as u32;
@@ -1468,7 +1413,6 @@ impl Db {
                     rate_bp,
                     stars_bp,
                     sigma_x10000,
-                    dominant_skill: dom_id,
                     seed_source_id: src_id,
                 });
             }
@@ -1557,12 +1501,9 @@ impl Db {
         keys: u8,
         min_rating: f64,
         max_rating: f64,
-        skill_focus: Option<&str>,
         excluded_mapsets: &[i64],
         only_base_rate: bool,
-        exclude_loved: bool,
     ) -> Result<Vec<MapRow>> {
-        let skill_id = skill_filter_to_id(skill_focus);
         let idx_vec = if keys == 7 {
             &self.rating_idx_7k
         } else {
@@ -1587,14 +1528,6 @@ impl Db {
             let r = &self.rates[ri];
             if only_base_rate && r.rate_bp != 100 {
                 return false;
-            }
-            if exclude_loved && self.beatmaps[r.beatmap_idx as usize].is_loved {
-                return false;
-            }
-            if let Some(sid) = skill_id {
-                if r.dominant_skill != sid {
-                    return false;
-                }
             }
             if !excluded_mapsets.is_empty() {
                 let bsid = self.beatmaps[r.beatmap_idx as usize].beatmapset_id;
@@ -1769,7 +1702,6 @@ impl Db {
         rate: f64,
         keys: u8,
         mode: &str,
-        skill_focus: Option<&str>,
         target_acc: f64,
         rating_before: f64,
     ) -> Result<MatchRow> {
@@ -1792,10 +1724,6 @@ impl Db {
             keys,
             mode: mode_to_id(mode),
             result: 0,
-            skill_focus: skill_focus
-                .filter(|s| !s.is_empty())
-                .map(skill_to_id)
-                .unwrap_or(255),
         };
         let idx = self.matches.len();
         self.matches.push(m);
@@ -1976,11 +1904,9 @@ impl Db {
     pub fn get_map_leaderboard(
         &self,
         keys: u8,
-        skill: Option<&str>,
         search: Option<&str>,
         limit: i64,
     ) -> Result<Vec<MapRow>> {
-        let skill_id = skill_filter_to_id(skill);
         let needle_storage: Vec<u8> = search
             .map(|q| q.trim().to_ascii_lowercase().into_bytes())
             .unwrap_or_default();
@@ -1996,11 +1922,6 @@ impl Db {
         for &ri_u32 in idx_vec.iter().rev() {
             let ri = ri_u32 as usize;
             let r = &self.rates[ri];
-            if let Some(sid) = skill_id {
-                if r.dominant_skill != sid {
-                    continue;
-                }
-            }
             if has_q {
                 let bm = &self.beatmaps[r.beatmap_idx as usize];
                 let title = self.text.get(bm.title_off, bm.title_len);
@@ -2144,12 +2065,6 @@ impl Db {
             keys: m.keys,
             mode: mode_to_id(&m.mode),
             result: result_to_id(&m.result),
-            skill_focus: m
-                .skill_focus
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(skill_to_id)
-                .unwrap_or(255),
         };
         if cm.match_id >= self.next_match_id {
             self.next_match_id = cm.match_id + 1;
@@ -2182,27 +2097,27 @@ impl Db {
     /// when starting with an empty database in DEV_MODE.
     pub fn seed_demo_catalog(&mut self) -> Result<usize> {
         let templates = [
-            // (beatmap_id, set_id, keys, artist, title, version, creator, od, bpm, len, ln_ratio, base_sr, skill, vec)
-            (1840595, 881010, 4, "xi", "Freedom Dive", "4K Another", "osuplayer111", 8.0, 222.0, 248.0, 0.04, 4.9, "Stream", SkillVector { stream: 0.55, chordstream: 0.2, jack: 0.05, tech: 0.05, ln: 0.03, stamina: 0.12 }),
-            (1967252, 941812, 4, "Camellia", "GHOST", "4K Spectral", "Malk", 8.5, 210.0, 290.0, 0.14, 5.8, "Tech", SkillVector { stream: 0.18, chordstream: 0.22, jack: 0.12, tech: 0.34, ln: 0.06, stamina: 0.08 }),
-            (2248105, 1072241, 4, "LeaF", "MopeMope", "4K Chordjack", "Kura", 8.0, 175.0, 134.0, 0.06, 5.2, "Jack", SkillVector { stream: 0.05, chordstream: 0.2, jack: 0.58, tech: 0.08, ln: 0.04, stamina: 0.05 }),
-            (2511902, 1205411, 4, "t+pazolite", "CENSORED!!", "4K Handstream", "Raveille", 8.0, 195.0, 152.0, 0.08, 4.4, "Chordstream", SkillVector { stream: 0.15, chordstream: 0.5, jack: 0.1, tech: 0.1, ln: 0.05, stamina: 0.1 }),
-            (2714921, 1309812, 4, "Silentroom", "Nhelv", "4K Inverse LN", "Underjoy", 8.5, 174.0, 176.0, 0.68, 5.5, "LN", SkillVector { stream: 0.06, chordstream: 0.08, jack: 0.06, tech: 0.18, ln: 0.54, stamina: 0.08 }),
-            (2154911, 1024881, 4, "M2U", "A Bella!", "4K Normal", "Wisp", 7.5, 160.0, 138.0, 0.12, 3.1, "Stream", SkillVector { stream: 0.52, chordstream: 0.18, jack: 0.08, tech: 0.1, ln: 0.08, stamina: 0.04 }),
-            (2884012, 1391021, 4, "Frums", "Credits", "4K EX", "SillyFangirl", 8.0, 185.0, 166.0, 0.22, 6.4, "Stamina", SkillVector { stream: 0.22, chordstream: 0.24, jack: 0.12, tech: 0.1, ln: 0.08, stamina: 0.24 }),
-            (3105514, 1510299, 4, "Sakuzyo", "Altale", "4K Release", "Koi", 8.0, 140.0, 158.0, 0.58, 3.8, "LN", SkillVector { stream: 0.08, chordstream: 0.08, jack: 0.04, tech: 0.18, ln: 0.58, stamina: 0.04 }),
+            // (beatmap_id, set_id, keys, artist, title, version, creator, od, bpm, len, ln_ratio, base_sr)
+            (1840595, 881010, 4, "xi", "Freedom Dive", "4K Another", "osuplayer111", 8.0, 222.0, 248.0, 0.04, 4.9),
+            (1967252, 941812, 4, "Camellia", "GHOST", "4K Spectral", "Malk", 8.5, 210.0, 290.0, 0.14, 5.8),
+            (2248105, 1072241, 4, "LeaF", "MopeMope", "4K Chordjack", "Kura", 8.0, 175.0, 134.0, 0.06, 5.2),
+            (2511902, 1205411, 4, "t+pazolite", "CENSORED!!", "4K Handstream", "Raveille", 8.0, 195.0, 152.0, 0.08, 4.4),
+            (2714921, 1309812, 4, "Silentroom", "Nhelv", "4K Inverse LN", "Underjoy", 8.5, 174.0, 176.0, 0.68, 5.5),
+            (2154911, 1024881, 4, "M2U", "A Bella!", "4K Normal", "Wisp", 7.5, 160.0, 138.0, 0.12, 3.1),
+            (2884012, 1391021, 4, "Frums", "Credits", "4K EX", "SillyFangirl", 8.0, 185.0, 166.0, 0.22, 6.4),
+            (3105514, 1510299, 4, "Sakuzyo", "Altale", "4K Release", "Koi", 8.0, 140.0, 158.0, 0.58, 3.8),
             // 7K pool
-            (1425912, 672410, 7, "xi", "Blue Zenith", "7K Another", "Sho", 8.0, 200.0, 245.0, 0.08, 5.4, "Chordstream", SkillVector { stream: 0.22, chordstream: 0.44, jack: 0.06, tech: 0.08, ln: 0.06, stamina: 0.14 }),
-            (1778421, 845112, 7, "SHK", "Identity Part 4", "7K MX", "Jinjin", 8.0, 180.0, 132.0, 0.05, 4.1, "Stream", SkillVector { stream: 0.52, chordstream: 0.22, jack: 0.08, tech: 0.08, ln: 0.04, stamina: 0.06 }),
-            (2441098, 1172301, 7, "Team Grimoire", "C18H27NO3", "7K Overjoy", "Nivrad", 8.5, 210.0, 164.0, 0.16, 6.6, "Tech", SkillVector { stream: 0.16, chordstream: 0.22, jack: 0.16, tech: 0.30, ln: 0.08, stamina: 0.08 }),
-            (2659021, 1277890, 7, "Aoi", "Re:End of a Dream", "7K LN Master", "Kuro", 8.5, 212.0, 182.0, 0.62, 5.9, "LN", SkillVector { stream: 0.08, chordstream: 0.12, jack: 0.05, tech: 0.16, ln: 0.51, stamina: 0.08 }),
-            (2911033, 1404210, 7, "P*Light", "TRIGGER HAPPY", "7K Jack", "Vex", 8.0, 182.0, 141.0, 0.07, 4.8, "Jack", SkillVector { stream: 0.1, chordstream: 0.22, jack: 0.48, tech: 0.1, ln: 0.04, stamina: 0.06 }),
-            (3012944, 1465110, 7, "Nhato", "Miss You", "7K Hyper", "Raku", 7.5, 138.0, 165.0, 0.20, 3.2, "Stream", SkillVector { stream: 0.48, chordstream: 0.22, jack: 0.04, tech: 0.08, ln: 0.12, stamina: 0.06 }),
+            (1425912, 672410, 7, "xi", "Blue Zenith", "7K Another", "Sho", 8.0, 200.0, 245.0, 0.08, 5.4),
+            (1778421, 845112, 7, "SHK", "Identity Part 4", "7K MX", "Jinjin", 8.0, 180.0, 132.0, 0.05, 4.1),
+            (2441098, 1172301, 7, "Team Grimoire", "C18H27NO3", "7K Overjoy", "Nivrad", 8.5, 210.0, 164.0, 0.16, 6.6),
+            (2659021, 1277890, 7, "Aoi", "Re:End of a Dream", "7K LN Master", "Kuro", 8.5, 212.0, 182.0, 0.62, 5.9),
+            (2911033, 1404210, 7, "P*Light", "TRIGGER HAPPY", "7K Jack", "Vex", 8.0, 182.0, 141.0, 0.07, 4.8),
+            (3012944, 1465110, 7, "Nhato", "Miss You", "7K Hyper", "Raku", 7.5, 138.0, 165.0, 0.20, 3.2),
         ];
 
         let rates: [f64; 6] = [0.85, 0.9, 1.0, 1.1, 1.2, 1.3];
         let mut items = Vec::with_capacity(templates.len() * rates.len());
-        for (bid, bsid, keys, artist, title, ver, creator, od, bpm, len, ln_r, sr, dom, sk) in templates {
+        for (bid, bsid, keys, artist, title, ver, creator, od, bpm, len, ln_r, sr) in templates {
             let sr: f64 = sr;
             for rate in rates {
                 let scaled_sr = (sr * rate.powf(0.85) * 100.0).round() / 100.0;
@@ -2224,10 +2139,7 @@ impl Db {
                     initial_rating: init_rating,
                     initial_rd: None,
                     seed_rating: None,
-                    dominant_skill: dom.into(),
-                    skills: sk,
                     seed_source: "demo-seed".into(),
-                    is_loved: false,
                 });
             }
         }
@@ -2257,7 +2169,7 @@ mod tests {
         let ladder = db.get_user_ladder(12345, 4).unwrap().unwrap();
         assert_eq!(ladder.rating, 1500.0);
         let cands = db
-            .find_candidate_maps(4, 1200.0, 1800.0, None, &[], false, false)
+            .find_candidate_maps(4, 1200.0, 1800.0, &[], false)
             .unwrap();
         assert!(!cands.is_empty());
     }
@@ -2270,7 +2182,7 @@ mod tests {
             .unwrap();
 
         let m_ranked_done = db
-            .create_match(555, 1840595, 1.0, 4, "RANKED", None, 95.0, 1420.0)
+            .create_match(555, 1840595, 1.0, 4, "RANKED", 95.0, 1420.0)
             .unwrap();
         db.finish_match(
             m_ranked_done.match_id,
@@ -2283,7 +2195,7 @@ mod tests {
         .unwrap();
 
         let m_prac_done = db
-            .create_match(555, 1840595, 1.0, 4, "PRACTICE", Some("Stream"), 98.0, 1435.0)
+            .create_match(555, 1840595, 1.0, 4, "PRACTICE", 98.0, 1435.0)
             .unwrap();
         db.finish_match(
             m_prac_done.match_id,
@@ -2296,7 +2208,7 @@ mod tests {
         .unwrap();
 
         let _m_ranked_ongoing = db
-            .create_match(555, 1840595, 1.0, 4, "RANKED", None, 95.0, 1435.0)
+            .create_match(555, 1840595, 1.0, 4, "RANKED", 95.0, 1435.0)
             .unwrap();
 
         let list = db.get_user_matches(555, 30).unwrap();
@@ -2331,7 +2243,7 @@ mod tests {
             "rate": 1.0,
             "keys": 4,
             "mode": "RANKED",
-            "skill_focus": null,
+            "skill_focus": "Stream",
             "target_acc": 95.0,
             "result": "WIN",
             "score_id": 123,
@@ -2367,13 +2279,7 @@ mod tests {
             initial_rating: 1400.0,
             initial_rd: Some(112.0),
             seed_rating: Some(1400.0),
-            dominant_skill: "Stream".into(),
-            skills: SkillVector {
-                stream: 0.7123456,
-                ..SkillVector::default()
-            },
             seed_source: "ms-calc-v2+xdc1".into(),
-            is_loved: false,
         };
         db.upsert_maps(std::slice::from_ref(&item)).unwrap();
         let row = db.get_map(4242, 1.0).unwrap().unwrap();
@@ -2432,6 +2338,7 @@ mod tests {
             "stars": 4.0,
             "dominant_skill": "Stream",
             "skills": {"stream": 1.0, "chordstream": 0.0, "jack": 0.0, "tech": 0.0, "ln": 0.0, "stamina": 0.0},
+            "is_loved": true,
             "seed_source": "rosu-pp",
             "rating": 1350.0,
             "rd": 150.0,
@@ -2442,7 +2349,6 @@ mod tests {
         });
         let legacy_row: MapRow = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(legacy_row.seed_rating, 0.0);
-        assert!(!legacy_row.is_loved);
     }
 
     #[test]
@@ -2453,14 +2359,10 @@ mod tests {
         {
             let mut db = Db::open(&path).unwrap();
             db.seed_demo_catalog().unwrap();
-            let mut loved_map = make_test_map(9_999_001, 1500.0);
-            loved_map.is_loved = true;
-            let ranked_map = make_test_map(9_999_002, 1500.0);
-            db.upsert_maps(&[loved_map, ranked_map]).unwrap();
             db.upsert_user(77, "PersistUser", "https://a.test/u.png", "RO", 1450.0, 1300.0)
                 .unwrap();
             let m = db
-                .create_match(77, 1840595, 1.0, 4, "RANKED", None, 95.0, 1450.0)
+                .create_match(77, 1840595, 1.0, 4, "RANKED", 95.0, 1450.0)
                 .unwrap();
             db.finish_match(m.match_id, "WIN", Some(42), Some(96.42), Some(1.0), Some(1468.5))
                 .unwrap();
@@ -2478,9 +2380,7 @@ mod tests {
         }
         {
             let db = Db::open(&path).unwrap();
-            assert_eq!(db.map_count().unwrap(), 86);
-            assert!(db.get_map(9_999_001, 1.0).unwrap().unwrap().is_loved);
-            assert!(!db.get_map(9_999_002, 1.0).unwrap().unwrap().is_loved);
+            assert_eq!(db.map_count().unwrap(), 84);
             let lad = db.get_user_ladder(77, 4).unwrap().unwrap();
             assert!((lad.rating - 1468.5).abs() < 1e-4);
             assert_eq!(lad.wins, 1);
@@ -2491,7 +2391,7 @@ mod tests {
             assert!((ms[0].0.accuracy.unwrap() - 96.42).abs() < 1e-6);
 
             let search_res = db
-                .get_map_leaderboard(4, None, Some("freedom DIVE"), 50)
+                .get_map_leaderboard(4, Some("freedom DIVE"), 50)
                 .unwrap();
             assert_eq!(search_res.len(), 6);
         }
@@ -2524,35 +2424,29 @@ mod tests {
             initial_rating: rating,
             initial_rd: Some(120.0),
             seed_rating: Some(rating),
-            dominant_skill: "Stream".into(),
-            skills: SkillVector::default(),
             seed_source: "test".into(),
-            is_loved: false,
         }
     }
 
     #[test]
-    fn find_candidate_maps_filters_base_rate_and_loved() {
+    fn find_candidate_maps_filters_base_rate() {
         let mut db = Db::open_in_memory().unwrap();
-        let mut loved_1x = make_test_map(5001, 1600.0);
-        loved_1x.is_loved = true;
-        let mut ranked_12x = make_test_map(5002, 1600.0);
-        ranked_12x.rate = 1.2;
-        let ranked_1x = make_test_map(5003, 1600.0);
-        db.upsert_maps(&[loved_1x, ranked_12x, ranked_1x]).unwrap();
+        let mut rate_12x = make_test_map(5002, 1600.0);
+        rate_12x.rate = 1.2;
+        let rate_1x = make_test_map(5003, 1600.0);
+        db.upsert_maps(&[rate_12x, rate_1x]).unwrap();
 
         let all = db
-            .find_candidate_maps(4, 1500.0, 1700.0, None, &[], false, false)
+            .find_candidate_maps(4, 1500.0, 1700.0, &[], false)
             .unwrap();
-        assert_eq!(all.len(), 3);
+        assert_eq!(all.len(), 2);
 
-        let pp_only = db
-            .find_candidate_maps(4, 1500.0, 1700.0, None, &[], true, true)
+        let base_only = db
+            .find_candidate_maps(4, 1500.0, 1700.0, &[], true)
             .unwrap();
-        assert_eq!(pp_only.len(), 1);
-        assert_eq!(pp_only[0].beatmap_id, 5003);
-        assert!((pp_only[0].rate - 1.0).abs() < 1e-6);
-        assert!(!pp_only[0].is_loved);
+        assert_eq!(base_only.len(), 1);
+        assert_eq!(base_only[0].beatmap_id, 5003);
+        assert!((base_only[0].rate - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -2569,7 +2463,7 @@ mod tests {
         db.upsert_maps(&items).unwrap();
 
         let cands = db
-            .find_candidate_maps(4, 1505.0, 1695.0, None, &[], false, false)
+            .find_candidate_maps(4, 1505.0, 1695.0, &[], false)
             .unwrap();
         assert_eq!(cands.len(), 200);
 
@@ -2611,13 +2505,13 @@ mod tests {
 
         // Inverted range returns empty without panicking.
         let inverted = db
-            .find_candidate_maps(4, 1700.0, 1500.0, None, &[], false, false)
+            .find_candidate_maps(4, 1700.0, 1500.0, &[], false)
             .unwrap();
         assert!(inverted.is_empty());
 
         // Ties split evenly below and above center.
         let tied = db
-            .find_candidate_maps(4, 1505.0, 1695.0, None, &[], false, false)
+            .find_candidate_maps(4, 1505.0, 1695.0, &[], false)
             .unwrap();
         assert_eq!(tied.len(), 200);
         assert_eq!(tied.iter().filter(|m| (m.rating - 1599.0).abs() < 1e-3).count(), 100);
@@ -2625,7 +2519,7 @@ mod tests {
 
         // Only maps above midpoint (mid == 0).
         let above_only = db
-            .find_candidate_maps(4, 1400.0, 1650.0, None, &[], false, false)
+            .find_candidate_maps(4, 1400.0, 1650.0, &[], false)
             .unwrap();
         assert_eq!(above_only.len(), 200);
         assert_eq!(above_only.iter().filter(|m| (m.rating - 1599.0).abs() < 1e-3).count(), 150);
@@ -2633,7 +2527,7 @@ mod tests {
 
         // Only maps below midpoint (mid == slice.len()).
         let below_only = db
-            .find_candidate_maps(4, 1550.0, 1800.0, None, &[], false, false)
+            .find_candidate_maps(4, 1550.0, 1800.0, &[], false)
             .unwrap();
         assert_eq!(below_only.len(), 200);
         assert_eq!(below_only.iter().filter(|m| (m.rating - 1601.0).abs() < 1e-3).count(), 150);

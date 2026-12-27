@@ -1,4 +1,4 @@
-use crate::glicko2::{star_to_rating, SkillVector};
+use crate::glicko2::star_to_rating;
 use anyhow::{bail, Context, Result};
 use rosu_pp::{Beatmap as RosuBeatmap, Difficulty as RosuDifficulty};
 use serde::{Deserialize, Serialize};
@@ -47,16 +47,6 @@ pub struct Note {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SkillBin {
-    pub sec: usize,
-    pub nps: f64,
-    pub strain: f64,
-    pub dominant: String,
-    pub ln_share: f64,
-    pub jack_share: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChartAnalysis {
     pub keys: u8,
     pub od: f64,
@@ -73,14 +63,11 @@ pub struct ChartAnalysis {
     pub peak_nps: f64,
     pub estimated_stars: f64,
     pub initial_rating: f64,
-    pub skills: SkillVector,
-    pub dominant_skill: String,
-    pub timeline: Vec<SkillBin>,
     pub notes: Vec<Note>,
 }
 
 /// Parse an osu!mania `.osu` file (4K or 7K) at a given playback `rate` (e.g. 0.8..=1.5)
-/// and compute its exact osu!lazer star rating (via `rosu-pp`), 6-axis skill vector, and 1-second skill timeline.
+/// and compute its exact osu!lazer star rating (via `rosu-pp`) and basic chart metrics.
 pub fn parse_and_analyze_osu(text: &str, rate: f64) -> Result<ChartAnalysis> {
     parse_and_analyze_osu_with_stars(text, rate, None)
 }
@@ -249,24 +236,12 @@ pub fn parse_and_analyze_osu_with_stars(
 
     let n_bins = (drain_sec.ceil() as usize).max(1);
     let mut bin_notes = vec![0usize; n_bins];
-    let mut bin_ln = vec![0usize; n_bins];
-    let mut bin_jack = vec![0usize; n_bins];
-    let mut bin_chord = vec![0usize; n_bins];
-    let mut bin_tech = vec![0.0f64; n_bins];
     let mut bin_strain = vec![0.0f64; n_bins];
 
     let mut col_last_t = vec![-1e9f64; keys as usize];
     let mut col_strain = vec![0.0f64; keys as usize];
     let mut hand_strain = [0.0f64; 2];
     let mut prev_row_t = first_t - 200.0;
-    let mut prev_gap: f64 = 150.0;
-    let mut prev_mask: u32 = 0;
-
-    let mut acc_stream = 0.0;
-    let mut acc_chordstream = 0.0;
-    let mut acc_jack = 0.0;
-    let mut acc_tech = 0.0;
-    let mut acc_ln = 0.0;
 
     for (t, cols, ln_in_row) in &rows {
         let bin = (((*t - first_t) / 1000.0).floor() as usize).min(n_bins - 1);
@@ -281,17 +256,11 @@ pub fn parse_and_analyze_osu_with_stars(
         hand_strain[0] *= (-gap_s / 0.55).exp();
         hand_strain[1] *= (-gap_s / 0.55).exp();
 
-        let mut mask: u32 = 0;
-        let mut jack_hits = 0usize;
         let mut row_strain = 0.0;
 
         for &c in cols {
-            mask |= 1 << c;
             let col_gap_s = ((*t - col_last_t[c]).max(25.0)) / 1000.0;
             let is_jack = col_gap_s < 0.24;
-            if is_jack {
-                jack_hits += 1;
-            }
             let jack_boost = if is_jack {
                 1.0 + (0.22 / col_gap_s).powf(1.35) * 0.75
             } else {
@@ -311,81 +280,18 @@ pub fn parse_and_analyze_osu_with_stars(
                 * ln_boost;
 
         bin_notes[bin] += chord_size;
-        bin_ln[bin] += *ln_in_row;
-        bin_jack[bin] += jack_hits;
-        if chord_size >= 2 {
-            bin_chord[bin] += 1;
-        }
-
-        // Rhythm irregularity & awkward overlap (tech signal)
-        let ratio = (gap_ms / prev_gap.max(18.0)).max(prev_gap / gap_ms);
-        let rhythm_irreg = if ratio > 1.25 && ratio < 4.5 && gap_ms < 260.0 {
-            (ratio - 1.2).min(2.0) * 0.65
-        } else {
-            0.0
-        };
-        let overlap = (mask & prev_mask).count_ones() as f64;
-        let tech_effort = rhythm_irreg + if overlap > 0.0 && chord_size >= 2 { 0.35 } else { 0.0 };
-        bin_tech[bin] += tech_effort;
         bin_strain[bin] = bin_strain[bin].max(total_row_effort);
 
-        // Accumulate skillset weights
-        if chord_size == 1 && jack_hits == 0 {
-            acc_stream += total_row_effort;
-        } else if chord_size >= 2 && jack_hits == 0 {
-            acc_chordstream += total_row_effort * (1.0 + 0.15 * chord_size as f64);
-        }
-        if jack_hits > 0 {
-            acc_jack += total_row_effort * (1.0 + 0.35 * jack_hits as f64);
-        }
-        acc_tech += tech_effort * (1.0 + total_row_effort * 0.15);
-        if *ln_in_row > 0 {
-            acc_ln += total_row_effort * 1.35 * (*ln_in_row as f64 / chord_size as f64);
-        }
-
-        prev_gap = gap_ms;
         prev_row_t = *t;
-        prev_mask = mask;
     }
 
-    // Build 1s skill timeline + aggregate overall difficulty (top-weighted percentile + stamina tail)
-    let mut timeline = Vec::with_capacity(n_bins);
     let mut sorted_strains: Vec<f64> = Vec::with_capacity(n_bins);
     let mut peak_nps = 0.0f64;
 
     for b in 0..n_bins {
         let nps = bin_notes[b] as f64;
         peak_nps = peak_nps.max(nps);
-        let ln_share = if bin_notes[b] > 0 {
-            bin_ln[b] as f64 / bin_notes[b] as f64
-        } else {
-            0.0
-        };
-        let jack_share = if bin_notes[b] > 0 {
-            bin_jack[b] as f64 / bin_notes[b] as f64
-        } else {
-            0.0
-        };
-        let dominant = if ln_share >= 0.35 {
-            "LN"
-        } else if jack_share >= 0.32 {
-            "Jack"
-        } else if bin_tech[b] >= 3.5 {
-            "Tech"
-        } else if bin_chord[b] as f64 >= (nps * 0.35).max(3.0) {
-            "Chordstream"
-        } else {
-            "Stream"
-        };
         sorted_strains.push(bin_strain[b]);
-        timeline.push(SkillBin {
-            sec: b,
-            nps,
-            strain: (bin_strain[b] * 100.0).round() / 100.0,
-            dominant: dominant.to_string(),
-            ln_share: (ln_share * 100.0).round() / 100.0,
-            jack_share: (jack_share * 100.0).round() / 100.0,
-        });
     }
 
     sorted_strains.sort_by(|a, b| b.total_cmp(a));
@@ -399,9 +305,6 @@ pub fn parse_and_analyze_osu_with_stars(
     }
     let core_strain = if w_sum > 0.0 { weighted / w_sum } else { 0.0 };
 
-    // Stamina factor: how well high strain sustains past 30s
-    let active_bins = sorted_strains.iter().filter(|&&s| s > core_strain * 0.65).count();
-    let stamina_score = (active_bins as f64 / 45.0).clamp(0.0, 2.5) * core_strain * 0.25;
     let estimated_stars = precomputed_stars
         .filter(|s| s.is_finite() && *s > 0.0)
         .map(|s| (s * 100.0).round() / 100.0)
@@ -414,17 +317,6 @@ pub fn parse_and_analyze_osu_with_stars(
             (fallback.clamp(0.4, 13.5) * 100.0).round() / 100.0
         });
 
-    let skills = SkillVector {
-        stream: acc_stream,
-        chordstream: acc_chordstream,
-        jack: acc_jack,
-        tech: acc_tech,
-        ln: acc_ln,
-        stamina: stamina_score * 25.0,
-    }
-    .normalized();
-
-    let dominant_skill = skills.dominant_label().to_string();
     let initial_rating = star_to_rating(estimated_stars);
 
     Ok(ChartAnalysis {
@@ -443,9 +335,6 @@ pub fn parse_and_analyze_osu_with_stars(
         peak_nps,
         estimated_stars: (estimated_stars * 100.0).round() / 100.0,
         initial_rating: initial_rating.round(),
-        skills,
-        dominant_skill,
-        timeline,
         notes,
     })
 }

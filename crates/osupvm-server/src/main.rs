@@ -107,31 +107,31 @@ async fn static_fallback(req: Request<Body>) -> Response {
         "/css/style.css" => serve_embedded_asset(
             &req,
             "text/css; charset=utf-8",
-            "\"css-v2\"",
+            "\"css-v3\"",
             assets::STYLE_CSS_GZ,
         ),
         "/js/api.js" => serve_embedded_asset(
             &req,
             "application/javascript; charset=utf-8",
-            "\"api-v3\"",
+            "\"api-v4\"",
             assets::API_JS_GZ,
         ),
         "/js/app.js" => serve_embedded_asset(
             &req,
             "application/javascript; charset=utf-8",
-            "\"app-v3\"",
+            "\"app-v4\"",
             assets::APP_JS_GZ,
         ),
         "/js/charts.js" => serve_embedded_asset(
             &req,
             "application/javascript; charset=utf-8",
-            "\"charts-v2\"",
+            "\"charts-v3\"",
             assets::CHARTS_JS_GZ,
         ),
         _ => serve_embedded_asset(
             &req,
             "text/html; charset=utf-8",
-            "\"html-v2\"",
+            "\"html-v3\"",
             assets::INDEX_HTML_GZ,
         ),
     }
@@ -174,9 +174,11 @@ async fn main() -> anyhow::Result<()> {
         Db::open_in_memory()?
     };
 
+    let mut legacy_map_shards = Vec::new();
     if let Some(ref fs) = firestore {
         match fs.hydrate_db(&mut db, config.dev_mode).await {
-            Ok((u, m, mt)) => {
+            Ok((u, m, mt, legacy)) => {
+                legacy_map_shards = legacy;
                 tracing::info!("Hydrated from Cloud Firestore: {u} users, {m} map-rates, {mt} matches")
             }
             Err(e) => tracing::warn!("Firestore startup hydration warning: {e}"),
@@ -207,6 +209,13 @@ async fn main() -> anyhow::Result<()> {
         osu,
         firestore,
     });
+    if !legacy_map_shards.is_empty() {
+        tracing::info!(
+            "Migrating {} legacy map_shards to B3 format...",
+            legacy_map_shards.len()
+        );
+        state.sync_map_shards(&legacy_map_shards).await;
+    }
     if !seeded_ids.is_empty() {
         state.sync_maps_bulk(&seeded_ids).await;
     }

@@ -746,7 +746,7 @@ mod tests {
             db1.upsert_user(101, "fakebrin", "", "RO", map.rating, 1400.0)
                 .unwrap();
             let m = db1
-                .create_match(101, 1840595, 1.0, 4, "RANKED", None, 95.0, map.rating)
+                .create_match(101, 1840595, 1.0, 4, "RANKED", 95.0, map.rating)
                 .unwrap();
             assert!(db1.record_ongoing_attempt(m.match_id, 555_001, 94.42, 1.0).unwrap());
             assert!(!db1.record_ongoing_attempt(m.match_id, 555_002, 91.50, 1.0).unwrap());
@@ -755,7 +755,7 @@ mod tests {
             db2.upsert_user(102, "blankresign", "", "RO", map.rating, 1400.0)
                 .unwrap();
             let m2 = db2
-                .create_match(102, 1840595, 1.0, 4, "RANKED", None, 95.0, map.rating)
+                .create_match(102, 1840595, 1.0, 4, "RANKED", 95.0, map.rating)
                 .unwrap();
             (m.match_id, m2.match_id)
         };
@@ -790,7 +790,7 @@ mod tests {
             db.upsert_user(103, "timeoutwin", "", "RO", map.rating, 1400.0)
                 .unwrap();
             let m = db
-                .create_match(103, 1840595, 1.0, 4, "RANKED", None, 95.0, map.rating)
+                .create_match(103, 1840595, 1.0, 4, "RANKED", 95.0, map.rating)
                 .unwrap();
             assert!(db.record_ongoing_attempt(m.match_id, 555_003, 96.25, 1.0).unwrap());
             m.match_id

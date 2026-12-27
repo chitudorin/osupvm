@@ -18,7 +18,7 @@ Log in with your osu! account in the browser, click **Queue Ranked** or **Start 
     4. **Rate-Curve Preservation:** Damped whole-beatmap shift + seed-aware rate monotonicity lets 1 match calibrate sibling rates without distorting per-chart rate elasticity.
   - **Player Top-100 Seeding:** New players signing in with osu! are seeded on the exact same Elo scale by matching their `scores/best` top-100 mania plays against the catalog (with keymode-specific 4K/7K pp fallback).
   - **Continuous accuracy-margin outcomes** centered at `95.0%` (99% beats 95.1%, and a 94.5% near-miss loses less than an 85% run or blank resign) for faster convergence than pure binary win/loss.
-  - **Targeted Practice Queue:** Pick a chart skillset (`All`, `Stream`, `Chordstream`, `Jack`, `Tech`, `LN`, `Stamina`) and a target accuracy slider (`92%`–`99%`); difficulty offset is inferred automatically from your chosen target accuracy.
+  - **Practice Queue:** Train unranked with a target accuracy slider (`92%`–`99%`); difficulty offset is inferred automatically from your chosen target accuracy.
   - **Tetr.io / QuaverPvM-style rank tiers** (`D` at 500 up to `X` at 2400).
 - **Clean QuaverPvM-Inspired UI:** Flat dark layout (`#232323`), crisp typography (`Lexend` / `Lexend Deca`), pastel rank blocks, and ranked-only profile match history.
 - **Ultra-Low Memory Architecture (~30–60 MB live RAM):**

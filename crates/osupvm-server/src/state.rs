@@ -114,7 +114,7 @@ impl AppState {
                 Some((
                     db.get_user_leaderboard(4, true, 100).unwrap_or_default(),
                     db.get_user_leaderboard(4, false, 100).unwrap_or_default(),
-                    db.get_map_leaderboard(4, None, None, 150).unwrap_or_default(),
+                    db.get_map_leaderboard(4, None, 150).unwrap_or_default(),
                 ))
             } else {
                 None
@@ -123,7 +123,7 @@ impl AppState {
                 Some((
                     db.get_user_leaderboard(7, true, 100).unwrap_or_default(),
                     db.get_user_leaderboard(7, false, 100).unwrap_or_default(),
-                    db.get_map_leaderboard(7, None, None, 150).unwrap_or_default(),
+                    db.get_map_leaderboard(7, None, 150).unwrap_or_default(),
                 ))
             } else {
                 None
@@ -187,15 +187,22 @@ impl AppState {
     }
 
     pub async fn sync_maps_bulk(self: &Arc<Self>, beatmap_ids: &[i64]) {
-        let Some(fs) = self.firestore.clone() else {
-            return;
-        };
         let mut shards: Vec<usize> = beatmap_ids
             .iter()
             .map(|&bid| crate::firestore::map_shard_of(bid))
             .collect();
         shards.sort_unstable();
         shards.dedup();
+        self.sync_map_shards(&shards).await;
+    }
+
+    pub async fn sync_map_shards(self: &Arc<Self>, shards: &[usize]) {
+        let Some(fs) = self.firestore.clone() else {
+            return;
+        };
+        if shards.is_empty() {
+            return;
+        }
 
         // Encode & upload in waves of 4 shards so peak transient RAM stays tiny
         for wave in shards.chunks(4) {
@@ -209,10 +216,10 @@ impl AppState {
                     let bytes = if rows.is_empty() {
                         Vec::new()
                     } else {
-                        match crate::firestore::encode_shard_b2(&rows) {
+                        match crate::firestore::encode_shard_b3(&rows) {
                             Ok(b) => b,
                             Err(e) => {
-                                tracing::warn!("B2 encode shard_{s:02} failed: {e}");
+                                tracing::warn!("B3 encode shard_{s:02} failed: {e}");
                                 continue;
                             }
                         }

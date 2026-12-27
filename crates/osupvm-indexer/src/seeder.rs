@@ -5,7 +5,7 @@ use anyhow::{bail, Result};
 use osupvm_core::db::MapImportItem;
 use osupvm_core::glicko2::{
     enforce_rate_monotonicity, ms_overall_to_rating, proj7k_level_to_rating_7k, star_to_rating,
-    xdc1_points_to_rating_4k, SkillVector, RATING_FLOOR,
+    xdc1_points_to_rating_4k, RATING_FLOOR,
 };
 use osupvm_core::osu_parser::{calculate_lazer_stars_batch, parse_and_analyze_osu_with_stars};
 use std::collections::HashMap;
@@ -34,8 +34,6 @@ pub struct SeededRate {
     pub initial_rating: f64,
     pub initial_rd: f64,
     pub seed_rating: f64,
-    pub dominant_skill: String,
-    pub skills: SkillVector,
     pub seed_source: String,
 }
 
@@ -58,10 +56,7 @@ impl SeededRate {
             initial_rating: self.initial_rating,
             initial_rd: Some(self.initial_rd),
             seed_rating: Some(self.seed_rating),
-            dominant_skill: self.dominant_skill,
-            skills: self.skills,
             seed_source: self.seed_source,
-            is_loved: false,
         }
     }
 }
@@ -157,61 +152,6 @@ impl ChartSeeder {
                 bail!("ms-calc returned invalid overall {overall}");
             }
 
-            let max_score = |names: &[&str]| -> f64 {
-                names
-                    .iter()
-                    .map(|k| scores.fget(k, 0.0).max(0.0))
-                    .fold(0.0, f64::max)
-            };
-            let endurance_load = res
-                .dict("endurance")
-                .map_or(0.0, |e| e.fget("load", 0.0).max(0.0));
-            let stam_ratio = (scores.fget("stamina", overall) / overall.max(0.01) - 0.88).max(0.0);
-            let stamina_raw = (stam_ratio * 2.5 + endurance_load * 0.45) * overall;
-
-            let rice_factor = 1.0 - 0.45 * ((ln_ratio - 0.25) / 0.65).clamp(0.0, 1.0);
-            let ln_raw = max_score(&[
-                "ln",
-                "ln_general",
-                "ln_tech",
-                "ln_inverse",
-                "ln_release",
-                "shield",
-            ])
-            .max(if ln_ratio >= 0.30 {
-                overall * ln_ratio * 1.15
-            } else {
-                0.0
-            });
-            let skills = SkillVector {
-                stream: max_score(&[
-                    "stream",
-                    "delay",
-                    "dump",
-                    "jumptrill",
-                    "splittrill",
-                    "trill1h",
-                    "anchor",
-                ]) * rice_factor,
-                chordstream: max_score(&["jumpstream", "handstream", "chordstream", "bracket"])
-                    * rice_factor,
-                jack: max_score(&[
-                    "jackspeed",
-                    "jack",
-                    "chordjack",
-                    "minijack",
-                    "longjack",
-                    "vibro",
-                    "quadstream",
-                ]) * rice_factor,
-                tech: max_score(&["technical", "patterntech", "rhythmtech", "sv"]) * rice_factor,
-                ln: ln_raw,
-                stamina: stamina_raw.max(0.0),
-            }
-            .normalized()
-            .rounded_4dp();
-
-            let dominant_skill = skills.dominant_label().to_string();
             let ms_elo = ms_overall_to_rating(keys, overall);
             let mut elo = ms_elo;
             let mut spread_opt: Option<f64> = None;
@@ -317,8 +257,6 @@ impl ChartSeeder {
                 initial_rating: rounded_elo,
                 initial_rd,
                 seed_rating: rounded_elo,
-                dominant_skill,
-                skills,
                 seed_source: source,
             });
         }
@@ -374,8 +312,6 @@ impl ChartSeeder {
                     initial_rating: rating,
                     initial_rd: 165.0,
                     seed_rating: rating,
-                    dominant_skill: a.dominant_skill,
-                    skills: a.skills.rounded_4dp(),
                     seed_source: seed_source.into(),
                 });
             }
@@ -489,7 +425,7 @@ mod tests {
         );
 
         let r4_ln = seeder.seed_beatmap_rates(9003, &c4_ln, &[1.0], None, None).unwrap();
-        assert_eq!(r4_ln[0].dominant_skill, "LN");
+        assert!(r4_ln[0].ln_ratio > 0.9);
         assert!(!r4_ln[0].seed_source.contains("+xdc1"));
 
         let r7 = seeder
@@ -499,6 +435,6 @@ mod tests {
         assert!(r7[0].initial_rating < r7[1].initial_rating && r7[1].initial_rating < r7[2].initial_rating);
 
         let r7_ln = seeder.seed_beatmap_rates(9005, &c7_ln, &[1.0], None, None).unwrap();
-        assert_eq!(r7_ln[0].dominant_skill, "LN");
+        assert!(r7_ln[0].ln_ratio > 0.9);
     }
 }
