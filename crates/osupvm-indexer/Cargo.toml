@@ -2,7 +2,7 @@
 name = "osupvm-indexer"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 description = "Offline/CI beatmap indexer and ManiaScope/XDC1 difficulty importer for osuPvM"
 
 [dependencies]

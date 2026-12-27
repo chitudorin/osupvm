@@ -3,10 +3,7 @@
 .env
 .env.*
 target/
-crates/
-Cargo.toml
-Cargo.lock
-Dockerfile
+crates/osupvm-indexer/
 docker-compose.yml
 data/
 charts/
@@ -15,7 +12,4 @@ charts/
 *.db-shm
 .github/
 .firebaserc
-README.md
-LICENSE
-NOTICE
 .cache/

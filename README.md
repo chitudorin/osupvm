@@ -2,97 +2,115 @@
 
 **Clientless 4K & 7K Player vs. Map ranked ladder and practice platform for osu!lazer.**
 
-Log in with your osu! account in the browser, click **Queue Ranked** or **Start Practice**, play the assigned beatmap + custom rate in **osu!lazer**, and get automatic score verification and continuous Glicko-2+ rating updates—with **zero desktop client or overlay to install**.
+Log in with osu! in the browser, queue Ranked or Practice, play the assigned map + custom rate in **osu!lazer**, and get automatic score verification and continuous Glicko-2+ rating updates — with no desktop client or overlay.
 
----
+## Highlights
 
-## Features
+- **Clientless & osu!lazer-only:** Authenticates via osu! API v2 OAuth2, validates custom lazer rate mods (`DT`/`NC`/`HT`/`DC` `speed_change`), and rejects osu!stable / Classic (`CL`) and unranked mods.
+- **Independent 4K & 7K Ladders:** Continuous Glicko-2+ outcomes (centered at `95.0%` acc), top-100 new-player seeding, Practice queue with target accuracy slider (`92%`–`99%`), and `D`–`X` rank tiers.
+- **Offline Map Seeding (`osupvm-indexer`):** 4-stage initial map Elo seeding (`ms-calc`, XDC1/Proj7k ensemble, ManiaScope + live-score calibration, `rosu-pp` stars) runs offline or via daily GitHub Actions.
+- **Ultra-lean Runtime (~30–60 MB RAM):** Single static Rust binary (`axum`, embedded pre-gzipped `web/` assets, compact binary arena store) with optional Cloud Firestore write-through persistence (`64` map shards + `16` match shards).
 
-- **Strictly clientless & osu!lazer-only:** Authenticates via osu! API v2 OAuth2, validates custom lazer speed mods (`DT`/`NC`/`HT`/`DC` `speed_change`), and rejects osu!stable / Classic (`CL`) and disallowed mods (`NF`, `EZ`, `HO`, `NR`, `DA`, `RD`, etc.).
-- **Dual 4K & 7K Ladders:** Independent player ratings, map ratings, and leaderboards for 4K and 7K.
-- **Upgraded Glicko-2+ Rating Engine:**
-  - **4-Stage Initial Map Elo Seeding (`osupvm-indexer`):**
-    1. **Primary (`ms-calc`, MIT):** ManiaScope's biomechanical accuracy-loss model across 4K & 7K, RC & LN, OD hit windows, and custom rates, mapped onto keymode-calibrated Dan Elo curves (`rosu-pp` stars kept for display).
-    2. **Secondary Ensemble + Dynamic RD:** Blends **XDC1** (MIT, 4K Rice ≥ 10th Dan) and **Proj7k** (MIT, 7K) to sharpen top-end estimates and set disagreement-driven initial `RD` (`85–220`).
-    3. **Empirical Cold-Start Calibration:** Reads ManiaScope's `public.msp` `mb`/`mbr` residuals via HTTP Range (header-only, ~3 MB cached) plus non-censored live osu! API v2 tail-accuracy/pass-rate calibration for brand-new/future ranked maps.
-    4. **Rate-Curve Preservation:** Damped whole-beatmap shift + seed-aware rate monotonicity lets 1 match calibrate sibling rates without distorting per-chart rate elasticity.
-  - **Player Top-100 Seeding:** New players signing in with osu! are seeded on the exact same Elo scale by matching their `scores/best` top-100 mania plays against the catalog (with keymode-specific 4K/7K pp fallback).
-  - **Continuous accuracy-margin outcomes** centered at `95.0%` (99% beats 95.1%, and a 94.5% near-miss loses less than an 85% run or blank resign) for faster convergence than pure binary win/loss.
-  - **Practice Queue:** Train unranked with a target accuracy slider (`92%`–`99%`); difficulty offset is inferred automatically from your chosen target accuracy.
-  - **Tetr.io / QuaverPvM-style rank tiers** (`D` at 500 up to `X` at 2400).
-- **Clean QuaverPvM-Inspired UI:** Flat dark layout (`#232323`), crisp typography (`Lexend` / `Lexend Deca`), pastel rank blocks, and ranked-only profile match history.
-- **Ultra-Low Memory Architecture (~30–60 MB live RAM):**
-  - Single **Rust** binary (`axum` + embedded **SQLite WAL** with 16 MB page cache + in-memory leaderboards — no Redis, no Postgres/MySQL, no Node runtime, no GPU). Heavy calculators (`ms-calc`, XDC1, Proj7k) stay isolated in `osupvm-indexer`.
-  - Runs comfortably on a **256–512 MB RAM** VPS or Cloud Run container (`min-instances=0` scale-to-zero).
-  - Optional **Cloud Firestore write-through persistence** with **64 gzip-compressed map shards** (`map_shards/shard_00..shard_63`), keeping cold-start hydration at ≤ 64 Firestore reads.
-  - Map indexing runs **offline or via daily GitHub Actions** (`osupvm-indexer`) so heavy chart calculation never touches the live server's RAM.
+## Local Development
 
----
+```bash
+cp .env.example .env          # DEV_MODE=true enables Demo Login + starter catalog
+cargo run -p osupvm-server    # http://localhost:8080
+cargo test --workspace        # run unit tests
+```
 
-## Quick Start (Local Development)
+## Configuration
 
-1. Copy the environment template:
-   ```bash
-   cp .env.example .env
-   ```
-   By default `.env.example` sets `DEV_MODE=true`, which seeds a starter catalog of 4K & 7K maps and enables **Demo Login** + simulated score submission so you can test the full UI immediately without osu! OAuth keys.
+Create an osu! OAuth application at `https://osu.ppy.sh/home/account/edit#oauth` with callback URL `<PUBLIC_URL>/api/auth/callback`.
 
-2. Run the server:
-   ```bash
-   cargo run -p osupvm-server
-   ```
-   Open `http://localhost:8080`.
+| Variable | Required | Notes |
+| --- | --- | --- |
+| `PUBLIC_URL` | Prod | External base URL (e.g. `https://osupvm.example.com`) |
+| `OSU_CLIENT_ID` | Prod | osu! OAuth2 client ID |
+| `OSU_CLIENT_SECRET` | Prod | osu! OAuth2 client secret |
+| `OSU_CALLBACK_URL` | Optional | Defaults to `${PUBLIC_URL}/api/auth/callback` |
+| `SESSION_SECRET` | Prod | Random 32-byte hex string (`openssl rand -hex 32`) |
+| `ADMIN_TOKEN` | Optional | Bearer token for `/api/admin/maps/import` |
+| `DEV_MODE` | Optional | Set `false` in production (default `false` in Docker) |
+| `DB_PATH` | Optional | Local binary DB path (default `/app/data/osupvm.db` in Docker) |
+| `FIRESTORE_PROJECT` | Cloud Run | GCP project ID; enables Firestore write-through persistence |
+| `FIRESTORE_DATABASE` | Cloud Run | Firestore database ID (default `osupvm-db`) |
 
-3. Run all unit tests:
-   ```bash
-   cargo test --workspace
-   ```
+## Deploy with Docker
 
----
+### Docker Compose (recommended for VPS)
 
-## Production Setup (Real osu! OAuth2)
+Persists `/app/data` in a named volume and caps memory at `512M`:
 
-1. Create an OAuth application at `https://osu.ppy.sh/home/account/edit#oauth`:
-   - **Callback URL:** `https://your-domain.com/api/auth/callback`
-2. Configure `.env`:
-   ```env
-   PUBLIC_URL=https://your-domain.com
-   OSU_CLIENT_ID=your_client_id
-   OSU_CLIENT_SECRET=your_client_secret
-   OSU_CALLBACK_URL=https://your-domain.com/api/auth/callback
-   SESSION_SECRET=<openssl rand -hex 32>
-   ADMIN_TOKEN=<openssl rand -hex 32>
-   DEV_MODE=false
-   # Optional: Cloud Firestore persistence for stateless Cloud Run deployments
-   FIRESTORE_PROJECT=your-gcp-project
-   FIRESTORE_DATABASE=osupvm-db
-   ```
-3. Launch with Docker Compose (capped at 512 MB RAM):
-   ```bash
-   docker compose up -d --build
-   ```
+```bash
+cp .env.example .env
+# Edit .env: set DEV_MODE=false, PUBLIC_URL, OSU_CLIENT_ID, OSU_CLIENT_SECRET, SESSION_SECRET, ADMIN_TOKEN
+docker compose up -d --build
+```
 
----
+### Docker CLI
 
-## Indexing Ranked 4K & 7K Maps (`osupvm-indexer`)
+```bash
+docker build -t osupvm .
+docker run -d --name osupvm --restart unless-stopped \
+  -p 8080:8080 --env-file .env -v osupvm_data:/app/data osupvm
+```
 
-Keep map seeding completely off your live server by running `osupvm-indexer` locally or via the included daily GitHub Action (`.github/workflows/index-maps.yml`):
+## Deploy with Google Cloud Run
+
+Cloud Run builds the multi-stage `FROM scratch` `Dockerfile` directly and runs comfortably at `256Mi` RAM with scale-to-zero (`--min-instances=0`). Enable Cloud Run, Cloud Build, Firestore, and Secret Manager APIs in your GCP project, and ensure the Cloud Run runtime service account has `roles/datastore.user` and `roles/secretmanager.secretAccessor`.
+
+> Keep `--max-instances=1` so the in-memory store stays single-writer with Firestore shards.
+
+```bash
+export PROJECT_ID="your-gcp-project-id"
+export REGION="us-east1"
+
+# 1. Create a Firestore Native database for persistence across cold starts
+gcloud firestore databases create \
+  --project="${PROJECT_ID}" --database=osupvm-db \
+  --location="${REGION}" --type=firestore-native --quiet
+
+# 2. Store sensitive values in Secret Manager
+printf '%s' 'your_osu_client_secret' | gcloud secrets create osu-client-secret --project="${PROJECT_ID}" --data-file=- --quiet
+openssl rand -hex 32 | tr -d '\n' | gcloud secrets create osupvm-session-secret --project="${PROJECT_ID}" --data-file=- --quiet
+openssl rand -hex 32 | tr -d '\n' | gcloud secrets create osupvm-admin-token --project="${PROJECT_ID}" --data-file=- --quiet
+
+# 3. Build and deploy from source
+gcloud run deploy osupvm \
+  --source=. \
+  --project="${PROJECT_ID}" \
+  --region="${REGION}" \
+  --allow-unauthenticated \
+  --memory=256Mi \
+  --min-instances=0 \
+  --max-instances=1 \
+  --set-env-vars="DEV_MODE=false,PUBLIC_URL=https://your-domain.com,OSU_CLIENT_ID=your_client_id,FIRESTORE_PROJECT=${PROJECT_ID},FIRESTORE_DATABASE=osupvm-db" \
+  --set-secrets="OSU_CLIENT_SECRET=osu-client-secret:latest,SESSION_SECRET=osupvm-session-secret:latest,ADMIN_TOKEN=osupvm-admin-token:latest" \
+  --quiet
+```
+
+If you use the generated `.run.app` URL instead of a custom domain, update `PUBLIC_URL` after the first deploy and set `<PUBLIC_URL>/api/auth/callback` in your osu! OAuth app:
+
+```bash
+gcloud run services update osupvm \
+  --project="${PROJECT_ID}" --region="${REGION}" \
+  --update-env-vars="PUBLIC_URL=https://your-service-url.a.run.app" --quiet
+```
+
+## Indexing Maps (`osupvm-indexer`)
+
+Run map seeding locally or via `.github/workflows/index-maps.yml` (configure repository secrets `OSU_CLIENT_ID`, `OSU_CLIENT_SECRET`, `ADMIN_TOKEN`, and `OSUPVM_API_URL`):
 
 ```bash
 cargo run --release -p osupvm-indexer -- fetch-osu \
-  --pages 10 \
-  --sort plays_desc \
-  --query "keys=4" \
-  --max-maps 500 \
-  --concurrency 10 \
+  --pages 10 --sort plays_desc --query "keys=4" \
+  --max-maps 500 --concurrency 10 \
   --rates 0.85,0.9,1.0,1.1,1.2,1.3 \
-  --maniascope-public auto \
-  --calibrate-scores \
+  --maniascope-public auto --calibrate-scores \
   --api-url https://your-domain.com/api/admin/maps/import
 ```
 
----
-
 ## License
 
-Released under the **MIT License** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+Released under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).

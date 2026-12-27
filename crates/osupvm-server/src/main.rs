@@ -131,7 +131,7 @@ async fn static_fallback(req: Request<Body>) -> Response {
         _ => serve_embedded_asset(
             &req,
             "text/html; charset=utf-8",
-            "\"html-v3\"",
+            "\"html-v4\"",
             assets::INDEX_HTML_GZ,
         ),
     }

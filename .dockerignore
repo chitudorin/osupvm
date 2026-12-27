@@ -1,0 +1,14 @@
+.git/
+.gitignore
+.env
+.env.*
+target/
+crates/osupvm-indexer/
+data/
+charts/
+*.db
+*.db-wal
+*.db-shm
+.github/
+.firebaserc
+.cache/

@@ -2,7 +2,7 @@
 name = "osupvm-core"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 description = "Core Glicko-2+ rating engine, 4K/7K chart analyzer, and compact arena store for osuPvM"
 
 [features]
