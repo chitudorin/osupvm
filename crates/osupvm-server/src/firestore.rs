@@ -664,7 +664,7 @@ pub fn encode_match_shard_ms2(rows: &[MatchRow]) -> Result<Vec<u8>> {
         raw.push(flags);
         raw.push(result_to_id(&m.result));
         put_uvarint(&mut raw, (m.rate * 100.0).round().clamp(1.0, 500.0) as u64);
-        put_uvarint(&mut raw, (m.target_acc * 100.0).round().clamp(0.0, 10_000.0) as u64);
+        put_uvarint(&mut raw, 9500); // legacy target_acc (fixed 95.0%)
         raw.extend_from_slice(&(m.rating_before as f32).to_le_bytes());
 
         if let Some(sid) = m.score_id {
@@ -721,7 +721,7 @@ pub fn decode_match_shard_ms2(data: &[u8]) -> Result<Vec<MatchRow>> {
         let mode = id_to_mode(if (flags & (1 << 1)) != 0 { 1 } else { 0 }).to_string();
         let result = id_to_result(r.u8()?).to_string();
         let rate = (r.uvarint()? as f64) / 100.0;
-        let target_acc = (r.uvarint()? as f64) / 100.0;
+        let _legacy_target_acc = r.uvarint()?;
         let rating_before = r.f32()? as f64;
 
         if (flags & (1 << 2)) != 0 {
@@ -760,7 +760,6 @@ pub fn decode_match_shard_ms2(data: &[u8]) -> Result<Vec<MatchRow>> {
             rate,
             keys,
             mode,
-            target_acc,
             result,
             score_id,
             accuracy,
@@ -1349,7 +1348,6 @@ mod tests {
                 rate: 1.0,
                 keys: 4,
                 mode: "RANKED".into(),
-                target_acc: 95.0,
                 result: if i % 2 == 0 { "WIN".into() } else { "LOSS".into() },
                 score_id: Some(900_000 + i),
                 accuracy: Some(94.5 + (i % 5) as f64),

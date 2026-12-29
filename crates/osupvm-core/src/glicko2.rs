@@ -57,29 +57,23 @@ pub fn expected_win_prob(player: GlickoRating, map: GlickoRating) -> f64 {
     )
 }
 
-/// Infer the practice rating offset from target accuracy using a log error-budget ratio
-/// anchored at 95.0% -> 0 Elo (e.g. 98.0% -> ~-302, 99.0% -> ~-531, 92.0% -> ~+155).
-pub fn target_acc_to_rating_offset(target_acc: f64) -> f64 {
-    let acc = target_acc.clamp(90.0, 99.5);
-    let err = (100.0 - acc).max(0.5);
-    (330.0 * (err / 5.0).ln()).clamp(-600.0, 300.0)
-}
+pub const TARGET_ACC: f64 = 95.0;
 
 /// Convert a continuous accuracy result into a Glicko-2 outcome score in [0.0, 1.0].
 ///
 /// - Resign/timeout/fail => 0.0
-/// - Pass below `target_acc` (e.g., 94.5% vs 95.0%) => softer loss (e.g. ~0.32) rather than cliff 0.0
-/// - Pass at or above `target_acc` => smooth win from ~0.68 (bare pass) up to ~0.98 (99%+)
+/// - Pass below `TARGET_ACC` (e.g., 94.5% vs 95.0%) => softer loss (e.g. ~0.32) rather than cliff 0.0
+/// - Pass at or above `TARGET_ACC` => smooth win from ~0.68 (bare pass) up to ~0.98 (99%+)
 ///
 /// This converges 3-5x faster than pure binary 0/1 while preserving the win/loss threshold semantics.
-pub fn accuracy_to_outcome(accuracy_pct: f64, target_acc_pct: f64, passed: bool) -> f64 {
+pub fn accuracy_to_outcome(accuracy_pct: f64, passed: bool) -> f64 {
     if !passed {
         return 0.0;
     }
-    let diff = accuracy_pct - target_acc_pct;
-    // Logistic curve centered at target_acc; scaled so +1.5% acc -> ~0.85, -1.5% -> ~0.15
+    let diff = accuracy_pct - TARGET_ACC;
+    // Logistic curve centered at TARGET_ACC; scaled so +1.5% acc -> ~0.85, -1.5% -> ~0.15
     let raw = 1.0 / (1.0 + (-diff * 1.15).exp());
-    if accuracy_pct >= target_acc_pct {
+    if accuracy_pct >= TARGET_ACC {
         // Ensure every true pass >= target registers clearly as a win (>= 0.65)
         (0.65 + 0.35 * ((raw - 0.5) * 2.0)).clamp(0.65, 1.0)
     } else {
@@ -473,11 +467,11 @@ mod tests {
 
     #[test]
     fn continuous_win_scales_with_accuracy() {
-        let bare_win = accuracy_to_outcome(95.05, 95.0, true);
-        let strong_win = accuracy_to_outcome(99.2, 95.0, true);
-        let close_loss = accuracy_to_outcome(94.6, 95.0, true);
-        let heavy_loss = accuracy_to_outcome(85.0, 95.0, true);
-        let fail = accuracy_to_outcome(96.0, 95.0, false);
+        let bare_win = accuracy_to_outcome(95.05, true);
+        let strong_win = accuracy_to_outcome(99.2, true);
+        let close_loss = accuracy_to_outcome(94.6, true);
+        let heavy_loss = accuracy_to_outcome(85.0, true);
+        let fail = accuracy_to_outcome(96.0, false);
 
         assert!(strong_win > bare_win && bare_win >= 0.65);
         assert!(close_loss <= 0.35 && close_loss > heavy_loss);
@@ -571,21 +565,5 @@ mod tests {
         let (r6, rd6) = infer_player_rating_from_plays(&plays, pp_base);
         assert!(r6 > pp_base + 150.0, "expected inferred rating above pp fallback: {r6} vs {pp_base}");
         assert!(rd6 < rd0 && rd6 >= 115.0);
-    }
-
-    #[test]
-    fn target_acc_offset_curve_anchors_and_scales() {
-        assert!((target_acc_to_rating_offset(95.0) - 0.0).abs() < 1e-6);
-        assert!((target_acc_to_rating_offset(98.0) - (-302.4)).abs() < 1.0);
-        assert!((target_acc_to_rating_offset(99.0) - (-531.1)).abs() < 1.0);
-        assert!((target_acc_to_rating_offset(92.0) - 155.1).abs() < 1.0);
-
-        let mut prev = target_acc_to_rating_offset(90.0);
-        for step in 1..=19 {
-            let acc = 90.0 + step as f64 * 0.5;
-            let cur = target_acc_to_rating_offset(acc);
-            assert!(cur < prev, "expected monotonic decrease at {acc}%: {cur} >= {prev}");
-            prev = cur;
-        }
     }
 }

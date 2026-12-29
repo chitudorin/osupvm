@@ -7,7 +7,7 @@ Log in with osu! in the browser, queue Ranked or Practice, play the assigned map
 ## Highlights
 
 - **Clientless & osu!lazer-only:** Authenticates via osu! API v2 OAuth2, validates custom lazer rate mods (`DT`/`NC`/`HT`/`DC` `speed_change`), and rejects osu!stable / Classic (`CL`) and unranked mods.
-- **Independent 4K & 7K Ladders:** Continuous Glicko-2+ outcomes (centered at `95.0%` acc), top-100 new-player seeding, Practice queue with target accuracy slider (`92%`–`99%`), and `D`–`X` rank tiers.
+- **Independent 4K & 7K Ladders:** Continuous Glicko-2+ outcomes (centered at `95.0%` acc), top-100 new-player seeding, unranked Practice queue, and `D`–`X` rank tiers.
 - **Offline Map Seeding (`osupvm-indexer`):** 4-stage initial map Elo seeding (`ms-calc`, XDC1/Proj7k ensemble, ManiaScope + live-score calibration, `rosu-pp` stars) runs offline or via daily GitHub Actions.
 - **Ultra-lean Runtime (~30–60 MB RAM):** Single static Rust binary (`axum`, embedded pre-gzipped `web/` assets, compact binary arena store) with optional Cloud Firestore write-through persistence (`64` map shards + `16` match shards).
 

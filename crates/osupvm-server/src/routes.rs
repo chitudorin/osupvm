@@ -2,7 +2,7 @@ use crate::auth::{
     attach_cookie, clear_session_cookie_header, current_user_id, extract_cookie, hex_encode,
     make_session_cookie_header, sign_user_cookie, OAUTH_STATE_COOKIE,
 };
-use crate::matchmaker::{matchmake, QueueParams, MATCH_TIMEOUT_SECS};
+use crate::matchmaker::{matchmake, MATCH_TIMEOUT_SECS};
 use crate::state::{AppState, CachedPayload};
 use crate::submission::{settle_abandon, verify_and_submit};
 use axum::body::Body;
@@ -15,8 +15,8 @@ use axum::Router;
 use bytes::Bytes;
 use osupvm_core::db::{MapImportItem, MapRow};
 use osupvm_core::glicko2::{
-    expected_win_prob, infer_player_rating_from_plays, pp_to_initial_rating_for_keys,
-    target_acc_to_rating_offset, GlickoRating, RATING_FLOOR,
+    expected_win_prob, infer_player_rating_from_plays, pp_to_initial_rating_for_keys, GlickoRating,
+    RATING_FLOOR,
 };
 use osupvm_core::mods::extract_rate;
 use osupvm_core::time::{parse_rfc3339_secs, unix_now_secs};
@@ -472,10 +472,11 @@ struct QueueReq {
     keys: u8,
 }
 
-async fn post_queue(
+async fn start_match(
     headers: HeaderMap,
-    State(state): State<Arc<AppState>>,
+    state: Arc<AppState>,
     body: Bytes,
+    mode: &str,
 ) -> Response {
     let Some(uid) = current_user_id(&headers, &state) else {
         return json_resp(
@@ -493,18 +494,7 @@ async fn post_queue(
             &json!({ "error": "keys must be 4 or 7" }),
         );
     }
-    match matchmake(
-        &state,
-        uid,
-        QueueParams {
-            keys: body.keys,
-            mode: "RANKED".into(),
-            target_acc: 95.0,
-            rating_offset: 0.0,
-        },
-    )
-    .await
-    {
+    match matchmake(&state, uid, body.keys, mode).await {
         Ok((m, map)) => {
             let exp_win = calc_expected_win_prob(&state, uid, body.keys, &map);
             let created = parse_rfc3339_secs(&m.created_at).unwrap_or_else(unix_now_secs);
@@ -520,10 +510,12 @@ async fn post_queue(
     }
 }
 
-#[derive(Deserialize)]
-struct PracticeReq {
-    keys: u8,
-    target_acc: Option<f64>,
+async fn post_queue(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
+    start_match(headers, state, body, "RANKED").await
 }
 
 async fn post_practice(
@@ -531,49 +523,7 @@ async fn post_practice(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let Some(uid) = current_user_id(&headers, &state) else {
-        return json_resp(
-            StatusCode::UNAUTHORIZED,
-            &json!({ "error": "Login with osu! first" }),
-        );
-    };
-    let body: PracticeReq = match parse_json_body(&body) {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
-    if body.keys != 4 && body.keys != 7 {
-        return json_resp(
-            StatusCode::BAD_REQUEST,
-            &json!({ "error": "keys must be 4 or 7" }),
-        );
-    }
-    let target_acc = body.target_acc.unwrap_or(95.0).clamp(90.0, 99.5);
-    let rating_offset = target_acc_to_rating_offset(target_acc);
-    match matchmake(
-        &state,
-        uid,
-        QueueParams {
-            keys: body.keys,
-            mode: "PRACTICE".into(),
-            target_acc,
-            rating_offset,
-        },
-    )
-    .await
-    {
-        Ok((m, map)) => {
-            let exp_win = calc_expected_win_prob(&state, uid, body.keys, &map);
-            let created = parse_rfc3339_secs(&m.created_at).unwrap_or_else(unix_now_secs);
-            let rem = (MATCH_TIMEOUT_SECS - (unix_now_secs() - created)).max(0);
-            json_ok(&json!({
-                "match": m,
-                "map": map,
-                "remaining_sec": rem,
-                "expected_win_prob": exp_win,
-            }))
-        }
-        Err(e) => json_resp(StatusCode::BAD_REQUEST, &json!({ "error": e.to_string() })),
-    }
+    start_match(headers, state, body, "PRACTICE").await
 }
 
 #[derive(Deserialize, Default)]

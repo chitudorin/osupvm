@@ -7,13 +7,6 @@ use std::sync::Arc;
 pub const MATCH_TIMEOUT_SECS: i64 = 10 * 60; // 10 minutes
 const BLACKLIST_LAST_N_MAPSETS: i64 = 10;
 
-pub struct QueueParams {
-    pub keys: u8,
-    pub mode: String, // "RANKED" | "PRACTICE"
-    pub target_acc: f64,
-    pub rating_offset: f64,
-}
-
 fn random_index(len: usize) -> usize {
     if len <= 1 {
         return 0;
@@ -31,7 +24,8 @@ fn random_index(len: usize) -> usize {
 pub async fn matchmake(
     state: &Arc<AppState>,
     user_id: i64,
-    params: QueueParams,
+    keys: u8,
+    mode: &str,
 ) -> Result<(MatchRow, MapRow)> {
     let (match_row, map) = {
         let mut db = state.db.write().map_err(|_| anyhow!("db lock poisoned"))?;
@@ -44,14 +38,14 @@ pub async fn matchmake(
         }
 
         let ladder: UserLadderRow = db
-            .get_user_ladder(user_id, params.keys)?
+            .get_user_ladder(user_id, keys)?
             .ok_or_else(|| anyhow!("user ladder not found"))?;
 
         let excluded = db.recent_mapset_ids(user_id, BLACKLIST_LAST_N_MAPSETS)?;
 
-        let target_rating = (ladder.rating + params.rating_offset).clamp(500.0, 2800.0);
+        let target_rating = ladder.rating.clamp(500.0, 2800.0);
         // Low-rated players in Ranked start on comfortable 1.0x charts before ramping custom rates
-        let only_base_rate = params.mode == "RANKED" && ladder.rating < 1100.0;
+        let only_base_rate = mode == "RANKED" && ladder.rating < 1100.0;
 
         let mut window = 95.0;
         let mut picked: Option<MapRow> = None;
@@ -65,7 +59,7 @@ pub async fn matchmake(
             let use_base_only = only_base_rate && attempt < 4;
 
             let candidates = db.find_candidate_maps(
-                params.keys,
+                keys,
                 target_rating - window,
                 target_rating + window,
                 use_excluded,
@@ -83,7 +77,7 @@ pub async fn matchmake(
         let map = picked.ok_or_else(|| {
             anyhow!(
                 "No {}K maps available in the database yet. Seed maps with osupvm-indexer.",
-                params.keys
+                keys
             )
         })?;
 
@@ -91,9 +85,8 @@ pub async fn matchmake(
             user_id,
             map.beatmap_id,
             map.rate,
-            params.keys,
-            &params.mode,
-            params.target_acc,
+            keys,
+            mode,
             ladder.rating,
         )?;
         (match_row, map)
@@ -108,88 +101,11 @@ mod tests {
     use super::*;
     use crate::osu_api::OsuApiClient;
     use crate::state::{AppConfig, LeaderboardCache};
-    use osupvm_core::db::Db;
-    use osupvm_core::glicko2::target_acc_to_rating_offset;
+    use osupvm_core::db::{Db, MapImportItem};
     use std::sync::RwLock;
 
-    fn test_state() -> Arc<AppState> {
-        let mut db = Db::open_in_memory().unwrap();
-        db.seed_demo_catalog().unwrap();
-        let config = AppConfig {
-            host: "127.0.0.1".into(),
-            port: 8080,
-            public_url: "http://localhost:8080".into(),
-            db_path: ":memory:".into(),
-            persist_local_db: false,
-            osu_client_id: String::new(),
-            osu_client_secret: String::new(),
-            osu_callback_url: "http://localhost:8080/api/auth/callback".into(),
-            session_secret: "test".into(),
-            admin_token: String::new(),
-            glicko_tau: 0.5,
-            dev_mode: true,
-        };
-        Arc::new(AppState {
-            config,
-            db: RwLock::new(db),
-            cache: RwLock::new(LeaderboardCache::default()),
-            osu: OsuApiClient::new(String::new(), String::new(), String::new()),
-            firestore: None,
-        })
-    }
-
     #[tokio::test]
-    async fn practice_high_target_acc_picks_lower_rated_map() {
-        let state = test_state();
-        {
-            let mut db = state.db.write().unwrap();
-            db.upsert_user(10, "AccTester", "", "RO", 1500.0, 1500.0)
-                .unwrap();
-        }
-        let (_m98, map98) = matchmake(
-            &state,
-            10,
-            QueueParams {
-                keys: 4,
-                mode: "PRACTICE".into(),
-                target_acc: 98.0,
-                rating_offset: target_acc_to_rating_offset(98.0),
-            },
-        )
-        .await
-        .unwrap();
-
-        let state2 = test_state();
-        {
-            let mut db = state2.db.write().unwrap();
-            db.upsert_user(11, "BaseTester", "", "RO", 1500.0, 1500.0)
-                .unwrap();
-        }
-        let (_m95, map95) = matchmake(
-            &state2,
-            11,
-            QueueParams {
-                keys: 4,
-                mode: "PRACTICE".into(),
-                target_acc: 95.0,
-                rating_offset: target_acc_to_rating_offset(95.0),
-            },
-        )
-        .await
-        .unwrap();
-
-        assert!(
-            map98.rating < map95.rating - 150.0,
-            "expected 98% practice map ({}) to be significantly lower than 95% ({})",
-            map98.rating,
-            map95.rating
-        );
-    }
-
-    #[tokio::test]
-    async fn ranked_matchmake_picks_near_player_rating_in_dense_catalog() {
-        use osupvm_core::db::MapImportItem;
-
+    async fn matchmake_picks_near_player_rating_in_dense_catalog() {
         let mut db = Db::open_in_memory().unwrap();
         let mut items = Vec::with_capacity(603);
         let mut id = 3_000_000i64;
@@ -220,6 +136,8 @@ mod tests {
         db.upsert_maps(&items).unwrap();
         db.upsert_user(30, "DenseTester", "", "RO", 1600.0, 1600.0)
             .unwrap();
+        db.upsert_user(31, "PracticeTester", "", "RO", 1600.0, 1600.0)
+            .unwrap();
 
         let config = AppConfig {
             host: "127.0.0.1".into(),
@@ -243,23 +161,20 @@ mod tests {
             firestore: None,
         });
 
-        let (_m, map) = matchmake(
-            &state,
-            30,
-            QueueParams {
-                keys: 4,
-                mode: "RANKED".into(),
-                target_acc: 95.0,
-                rating_offset: 0.0,
-            },
-        )
-        .await
-        .unwrap();
-
+        let (m_ranked, map_ranked) = matchmake(&state, 30, 4, "RANKED").await.unwrap();
+        assert_eq!(m_ranked.mode, "RANKED");
         assert!(
-            (map.rating - 1600.0).abs() <= 40.0,
-            "expected matched map near 1600.0, got {}",
-            map.rating
+            (map_ranked.rating - 1600.0).abs() <= 40.0,
+            "expected ranked map near 1600.0, got {}",
+            map_ranked.rating
+        );
+
+        let (m_practice, map_practice) = matchmake(&state, 31, 4, "PRACTICE").await.unwrap();
+        assert_eq!(m_practice.mode, "PRACTICE");
+        assert!(
+            (map_practice.rating - 1600.0).abs() <= 40.0,
+            "expected practice map near 1600.0, got {}",
+            map_practice.rating
         );
     }
 }

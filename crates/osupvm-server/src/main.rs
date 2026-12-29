@@ -107,19 +107,19 @@ async fn static_fallback(req: Request<Body>) -> Response {
         "/css/style.css" => serve_embedded_asset(
             &req,
             "text/css; charset=utf-8",
-            "\"css-v3\"",
+            "\"css-v4\"",
             assets::STYLE_CSS_GZ,
         ),
         "/js/api.js" => serve_embedded_asset(
             &req,
             "application/javascript; charset=utf-8",
-            "\"api-v4\"",
+            "\"api-v5\"",
             assets::API_JS_GZ,
         ),
         "/js/app.js" => serve_embedded_asset(
             &req,
             "application/javascript; charset=utf-8",
-            "\"app-v4\"",
+            "\"app-v5\"",
             assets::APP_JS_GZ,
         ),
         "/js/charts.js" => serve_embedded_asset(

@@ -4,7 +4,7 @@ use anyhow::{anyhow, Result};
 use osupvm_core::db::{MapRow, MatchRow};
 use osupvm_core::glicko2::{
     accuracy_to_outcome, enforce_rate_monotonicity_with_seed, update_rating, GlickoRating,
-    MatchOutcome, RATING_FLOOR,
+    MatchOutcome, RATING_FLOOR, TARGET_ACC,
 };
 use osupvm_core::mods::validate_lazer_mods;
 use osupvm_core::time::{parse_rfc3339_secs, unix_now_secs};
@@ -32,7 +32,7 @@ pub async fn settle_match(
     played_rate: Option<f64>,
     passed: bool,
 ) -> Result<SubmissionResult> {
-    let (user_id, beatmap_id, match_keys, finished_match, updated_map, rating_delta, new_rating, target_acc) = {
+    let (user_id, beatmap_id, match_keys, finished_match, updated_map, rating_delta, new_rating) = {
         let mut db = state.db.write().map_err(|_| anyhow!("db lock poisoned"))?;
         let m = db
             .get_match(match_id)?
@@ -73,7 +73,7 @@ pub async fn settle_match(
             };
 
             let continuous_score = match accuracy_pct {
-                Some(acc) => accuracy_to_outcome(acc, m.target_acc, passed),
+                Some(acc) => accuracy_to_outcome(acc, passed),
                 None => 0.0,
             };
 
@@ -124,7 +124,6 @@ pub async fn settle_match(
             updated_map,
             rating_delta,
             new_rating,
-            m.target_acc,
         )
     };
 
@@ -138,7 +137,7 @@ pub async fn settle_match(
     let msg = match (result_kind, accuracy_pct) {
         ("WIN", Some(acc)) => format!("Verified {acc:.2}% lazer score — Victory!"),
         ("LOSS", Some(acc)) => {
-            format!("Settled with {acc:.2}% lazer score (needed {target_acc:.2}%).")
+            format!("Settled with {acc:.2}% lazer score (needed {TARGET_ACC:.2}%).")
         }
         ("RESIGN", _) => "Match resigned.".into(),
         ("TIMEOUT", _) => "Match timed out.".into(),
@@ -330,7 +329,7 @@ pub async fn settle_abandon(
     };
 
     if let Some(attempt) = pick_best_passing_attempt(api_attempt, cached) {
-        let result_kind = if attempt.accuracy_pct >= m.target_acc {
+        let result_kind = if attempt.accuracy_pct >= TARGET_ACC {
             "WIN"
         } else {
             "LOSS"
@@ -374,7 +373,7 @@ pub async fn verify_and_submit(
     if state.config.dev_mode && (!state.config.oauth_configured() || demo_accuracy.is_some()) {
         let acc = demo_accuracy.unwrap_or(96.42).clamp(50.0, 100.0);
         let passed = demo_passed.unwrap_or(true);
-        let outcome = if passed && acc >= m.target_acc {
+        let outcome = if passed && acc >= TARGET_ACC {
             "WIN"
         } else {
             "LOSS"
@@ -428,7 +427,7 @@ pub async fn verify_and_submit(
         }
     };
 
-    if best.passed && best.accuracy_pct >= m.target_acc {
+    if best.passed && best.accuracy_pct >= TARGET_ACC {
         return settle_match(
             state,
             m.match_id,
@@ -445,8 +444,7 @@ pub async fn verify_and_submit(
         return Ok(SubmissionResult {
             success: false,
             message: format!(
-                "Found a failed score on this map — pass with {:.2}%+ to win, or resign.",
-                m.target_acc
+                "Found a failed score on this map — pass with {TARGET_ACC:.2}%+ to win, or resign."
             ),
             match_row: Some(m),
             map: None,
@@ -474,8 +472,8 @@ pub async fn verify_and_submit(
     Ok(SubmissionResult {
         success: false,
         message: format!(
-            "Found a {:.2}% lazer score (below the {:.2}% target). Retry for {:.2}%+, or resign to settle with your best {:.2}% attempt!",
-            best.accuracy_pct, updated_match.target_acc, updated_match.target_acc, best_acc
+            "Found a {:.2}% lazer score (below the {TARGET_ACC:.2}% target). Retry for {TARGET_ACC:.2}%+, or resign to settle with your best {:.2}% attempt!",
+            best.accuracy_pct, best_acc
         ),
         match_row: Some(updated_match),
         map: None,
@@ -746,7 +744,7 @@ mod tests {
             db1.upsert_user(101, "fakebrin", "", "RO", map.rating, 1400.0)
                 .unwrap();
             let m = db1
-                .create_match(101, 1840595, 1.0, 4, "RANKED", 95.0, map.rating)
+                .create_match(101, 1840595, 1.0, 4, "RANKED", map.rating)
                 .unwrap();
             assert!(db1.record_ongoing_attempt(m.match_id, 555_001, 94.42, 1.0).unwrap());
             assert!(!db1.record_ongoing_attempt(m.match_id, 555_002, 91.50, 1.0).unwrap());
@@ -755,7 +753,7 @@ mod tests {
             db2.upsert_user(102, "blankresign", "", "RO", map.rating, 1400.0)
                 .unwrap();
             let m2 = db2
-                .create_match(102, 1840595, 1.0, 4, "RANKED", 95.0, map.rating)
+                .create_match(102, 1840595, 1.0, 4, "RANKED", map.rating)
                 .unwrap();
             (m.match_id, m2.match_id)
         };
@@ -790,7 +788,7 @@ mod tests {
             db.upsert_user(103, "timeoutwin", "", "RO", map.rating, 1400.0)
                 .unwrap();
             let m = db
-                .create_match(103, 1840595, 1.0, 4, "RANKED", 95.0, map.rating)
+                .create_match(103, 1840595, 1.0, 4, "RANKED", map.rating)
                 .unwrap();
             assert!(db.record_ongoing_attempt(m.match_id, 555_003, 96.25, 1.0).unwrap());
             m.match_id

@@ -27,11 +27,6 @@ const state = {
   demoSimAcc: 96.2,
   demoSimPassed: true,
 
-  // Practice controls (offset is inferred server-side from target_acc)
-  practice: {
-    target_acc: 95.0,
-  },
-
   // Leaderboards view
   lbTab: 'players', // 'players' | 'maps'
   lbPlayersAll: true,
@@ -388,40 +383,19 @@ async function handleLogout() {
   }
 }
 
-async function handleQueueRanked() {
+async function handleQueue(isRanked) {
   try {
     state.lastResult = null;
     state.resignArmed = false;
-    const res = await api.queueRanked(state.keys);
+    const res = await (isRanked ? api.queueRanked(state.keys) : api.queuePractice(state.keys));
     state.ongoing = {
       match: res.match,
       map: res.map,
       remaining_sec: Number(res.remaining_sec ?? 600),
       expected_win_prob: res.expected_win_prob ?? null,
     };
-    showToast(`Ranked ${state.keys}K match started — 10:00 on the clock.`, 'success');
-    renderPlayView();
-  } catch (err) {
-    showToast(err.message, 'error');
-  }
-}
-
-async function handleQueuePractice(customParams = null) {
-  try {
-    state.lastResult = null;
-    state.resignArmed = false;
-    const params = customParams || {
-      keys: state.keys,
-      target_acc: state.practice.target_acc,
-    };
-    const res = await api.queuePractice(params);
-    state.ongoing = {
-      match: res.match,
-      map: res.map,
-      remaining_sec: Number(res.remaining_sec ?? 600),
-      expected_win_prob: res.expected_win_prob ?? null,
-    };
-    showToast(`Practice ${params.keys}K match started (target ${Number(params.target_acc).toFixed(1)}%).`, 'success');
+    const label = isRanked ? 'Ranked' : 'Practice';
+    showToast(`${label} ${state.keys}K match started — 10:00 on the clock.`, 'success');
     renderPlayView();
   } catch (err) {
     showToast(err.message, 'error');
@@ -622,7 +596,7 @@ function renderPlayLoggedOut(main) {
       </div>
       <div class="home-feature">
         <h3>Practice Mode</h3>
-        <p>Train unranked without affecting your rating. Set your desired target accuracy and the matchmaker scales chart difficulty automatically.</p>
+        <p>Train unranked with the same <strong>95.0%</strong> target and Elo-matched chart selection, without affecting your rating.</p>
         <p>No desktop client, overlay, or Classic (osu!stable) scores — verified directly via osu! API v2.</p>
       </div>
     </section>
@@ -725,18 +699,13 @@ function renderPlayLobby(main) {
           <span class="tag">Unranked</span>
         </h2>
         <p class="queue-desc">
-          Pick a target accuracy without affecting your ranked rating.
+          Warm up on a ${state.keys}K chart matched to your Elo with no rating or match history impact.
         </p>
-
-        <div class="field-group">
-          <label for="practice-acc-slider">
-            <span>Target Accuracy</span>
-            <span class="mono" id="practice-acc-val">${Number(state.practice.target_acc).toFixed(1)}%</span>
-          </label>
-          <input type="range" id="practice-acc-slider" class="range-input" min="92" max="99" step="0.5" value="${state.practice.target_acc}" />
-          <div class="range-scale"><span>92%</span><span>95.5%</span><span>99%</span></div>
+        <div class="spec-row">
+          <div><span>Target</span><strong>95.0%</strong></div>
+          <div><span>Window</span><strong>10:00</strong></div>
+          <div><span>Rating</span><strong>Unrated</strong></div>
         </div>
-
         <div>
           <button type="button" class="btn btn-secondary btn-lg" id="btn-queue-practice">
             Start Practice (${state.keys}K)
@@ -746,15 +715,8 @@ function renderPlayLobby(main) {
     </section>
   `;
 
-  document.getElementById('btn-queue-ranked').addEventListener('click', handleQueueRanked);
-  document.getElementById('btn-queue-practice').addEventListener('click', () => handleQueuePractice());
-
-  const accSlider = document.getElementById('practice-acc-slider');
-  const accVal = document.getElementById('practice-acc-val');
-  accSlider.addEventListener('input', () => {
-    state.practice.target_acc = Number(accSlider.value);
-    accVal.textContent = `${state.practice.target_acc.toFixed(1)}%`;
-  });
+  document.getElementById('btn-queue-ranked').addEventListener('click', () => handleQueue(true));
+  document.getElementById('btn-queue-practice').addEventListener('click', () => handleQueue(false));
 }
 
 function renderActiveMatch(main) {
@@ -819,7 +781,7 @@ function renderActiveMatch(main) {
         <div class="match-timer-box">
           <div class="text-xs muted" style="text-transform:uppercase; letter-spacing:0.05em;">Time Left</div>
           <div class="match-timer${timerCls}" id="active-match-timer">${fmtTimer(remaining_sec)}</div>
-          <div class="mono text-xs muted" style="margin-top:4px;">Target ≥ <strong class="c-win">${Number(match.target_acc).toFixed(1)}%</strong></div>
+          <div class="mono text-xs muted" style="margin-top:4px;">Target ≥ <strong class="c-win">95.0%</strong></div>
           ${
             match.accuracy !== null && match.accuracy !== undefined
               ? `<div class="mono text-xs c-warn" style="margin-top:2px;">Best: <strong>${Number(match.accuracy).toFixed(2)}%</strong></div>`
@@ -1012,13 +974,7 @@ function renderPostMatch(main) {
     </section>
   `;
 
-  document.getElementById('btn-queue-again').addEventListener('click', () => {
-    if (isRanked) {
-      handleQueueRanked();
-    } else {
-      handleQueuePractice();
-    }
-  });
+  document.getElementById('btn-queue-again').addEventListener('click', () => handleQueue(isRanked));
   document.getElementById('btn-back-lobby').addEventListener('click', () => {
     state.lastResult = null;
     renderPlayView();
@@ -1554,7 +1510,7 @@ function renderGuideView() {
     <article class="faq-entry">
       <h2>3. Ranked vs. Practice</h2>
       <p>In <strong>Ranked</strong>, both player and map ratings update using continuous Glicko-2+ centered at <strong>95.0%</strong> accuracy: higher accuracy earns a stronger win, while a passing near-miss below 95.0% softens the rating loss compared to failing or resigning.</p>
-      <p>In <strong>Practice</strong>, ratings never change. Pick a target accuracy slider between <code>92%</code> and <code>99%</code>; the matchmaker automatically scales chart difficulty to match the chosen accuracy goal.</p>
+      <p>In <strong>Practice</strong>, ratings never change — you get the same <strong>95.0%</strong> target and Elo-matched chart selection as Ranked without affecting your rating or match history.</p>
     </article>
 
     <hr class="section-hr-subtle" />

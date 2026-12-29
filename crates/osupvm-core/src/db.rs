@@ -76,7 +76,6 @@ pub struct MatchRow {
     pub rate: f64,
     pub keys: u8,
     pub mode: String, // "RANKED" | "PRACTICE"
-    pub target_acc: f64,
     pub result: String, // "ONGOING" | "WIN" | "LOSS" | "RESIGN" | "TIMEOUT"
     pub score_id: Option<i64>,
     pub accuracy: Option<f64>,
@@ -301,7 +300,6 @@ struct CompactMatch {
     completed_at_secs: i64,
     rating_before: f32,
     rating_after: f32,
-    target_acc_bp: u16,
     accuracy_bp: u16,
     rate_bp: u16,
     played_rate_bp: u16,
@@ -605,7 +603,7 @@ impl Db {
             w_i64(&mut raw, m.completed_at_secs);
             w_f32(&mut raw, m.rating_before);
             w_f32(&mut raw, m.rating_after);
-            w_u16(&mut raw, m.target_acc_bp);
+            w_u16(&mut raw, 9500); // legacy target_acc_bp (fixed 95.0%)
             w_u16(&mut raw, m.accuracy_bp);
             w_u16(&mut raw, m.rate_bp);
             w_u16(&mut raw, m.played_rate_bp);
@@ -802,16 +800,24 @@ impl Db {
         self.user_matches.clear();
         self.ongoing_by_user.clear();
         for _ in 0..match_count {
+            let match_id = r.i64()?;
+            let user_id = r.i64()?;
+            let beatmap_id = r.i64()?;
+            let score_id = r.i64()?;
+            let created_at_secs = r.i64()?;
+            let completed_at_secs = r.i64()?;
+            let rating_before = r.f32()?;
+            let rating_after = r.f32()?;
+            let _legacy_target_acc_bp = r.u16()?;
             let m = CompactMatch {
-                match_id: r.i64()?,
-                user_id: r.i64()?,
-                beatmap_id: r.i64()?,
-                score_id: r.i64()?,
-                created_at_secs: r.i64()?,
-                completed_at_secs: r.i64()?,
-                rating_before: r.f32()?,
-                rating_after: r.f32()?,
-                target_acc_bp: r.u16()?,
+                match_id,
+                user_id,
+                beatmap_id,
+                score_id,
+                created_at_secs,
+                completed_at_secs,
+                rating_before,
+                rating_after,
                 accuracy_bp: r.u16()?,
                 rate_bp: r.u16()?,
                 played_rate_bp: r.u16()?,
@@ -934,7 +940,6 @@ impl Db {
             rate: bp_to_rate(m.rate_bp),
             keys: m.keys,
             mode: id_to_mode(m.mode).to_string(),
-            target_acc: (m.target_acc_bp as f64) / 100.0,
             result: id_to_result(m.result).to_string(),
             score_id: if m.score_id == 0 {
                 None
@@ -1694,7 +1699,6 @@ impl Db {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn create_match(
         &mut self,
         user_id: i64,
@@ -1702,7 +1706,6 @@ impl Db {
         rate: f64,
         keys: u8,
         mode: &str,
-        target_acc: f64,
         rating_before: f64,
     ) -> Result<MatchRow> {
         let id = self.next_match_id;
@@ -1717,7 +1720,6 @@ impl Db {
             completed_at_secs: 0,
             rating_before: rating_before as f32,
             rating_after: f32::NAN,
-            target_acc_bp: (target_acc * 100.0).round().clamp(0.0, 10_000.0) as u16,
             accuracy_bp: u16::MAX,
             rate_bp: rate_to_bp(rate),
             played_rate_bp: 0,
@@ -2055,7 +2057,6 @@ impl Db {
                 .unwrap_or(0),
             rating_before: m.rating_before as f32,
             rating_after: m.rating_after.map(|v| v as f32).unwrap_or(f32::NAN),
-            target_acc_bp: (m.target_acc * 100.0).round().clamp(0.0, 10_000.0) as u16,
             accuracy_bp: m
                 .accuracy
                 .map(|a| (a * 100.0).round().clamp(0.0, 10_000.0) as u16)
@@ -2182,7 +2183,7 @@ mod tests {
             .unwrap();
 
         let m_ranked_done = db
-            .create_match(555, 1840595, 1.0, 4, "RANKED", 95.0, 1420.0)
+            .create_match(555, 1840595, 1.0, 4, "RANKED", 1420.0)
             .unwrap();
         db.finish_match(
             m_ranked_done.match_id,
@@ -2195,7 +2196,7 @@ mod tests {
         .unwrap();
 
         let m_prac_done = db
-            .create_match(555, 1840595, 1.0, 4, "PRACTICE", 98.0, 1435.0)
+            .create_match(555, 1840595, 1.0, 4, "PRACTICE", 1435.0)
             .unwrap();
         db.finish_match(
             m_prac_done.match_id,
@@ -2208,7 +2209,7 @@ mod tests {
         .unwrap();
 
         let _m_ranked_ongoing = db
-            .create_match(555, 1840595, 1.0, 4, "RANKED", 95.0, 1435.0)
+            .create_match(555, 1840595, 1.0, 4, "RANKED", 1435.0)
             .unwrap();
 
         let list = db.get_user_matches(555, 30).unwrap();
@@ -2362,7 +2363,7 @@ mod tests {
             db.upsert_user(77, "PersistUser", "https://a.test/u.png", "RO", 1450.0, 1300.0)
                 .unwrap();
             let m = db
-                .create_match(77, 1840595, 1.0, 4, "RANKED", 95.0, 1450.0)
+                .create_match(77, 1840595, 1.0, 4, "RANKED", 1450.0)
                 .unwrap();
             db.finish_match(m.match_id, "WIN", Some(42), Some(96.42), Some(1.0), Some(1468.5))
                 .unwrap();

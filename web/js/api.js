@@ -74,13 +74,10 @@ export function queueRanked(keys) {
   });
 }
 
-export function queuePractice({ keys, target_acc }) {
+export function queuePractice(keys) {
   return request('/api/match/practice', {
     method: 'POST',
-    body: {
-      keys: Number(keys),
-      target_acc: Number(target_acc),
-    },
+    body: { keys: Number(keys) },
   });
 }
 
